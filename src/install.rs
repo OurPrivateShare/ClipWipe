@@ -575,6 +575,9 @@ fn write_message(stream: &mut TcpStream, text: &str) -> Result<()> {
 }
 
 fn authenticated_channel(stream: TcpStream, token: &str) -> Result<Option<BufReader<TcpStream>>> {
+    // Winsock accept inherits the listener's nonblocking mode. Read timeouts do
+    // not change that mode: delayed helper replies would fail with error 10035.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     let mut reader = BufReader::new(stream);
     // Port probes, EOF and malformed pre-authentication messages are unrelated
@@ -761,6 +764,67 @@ mod platform;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_setup_channel_waits_for_delayed_authentication_and_result() -> Result<()> {
+        for delay_authentication in [false, true] {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            listener.set_nonblocking(true)?;
+            let address = listener.local_addr()?;
+            let (connected, ready) = std::sync::mpsc::channel();
+            let client = std::thread::spawn(move || -> std::result::Result<(), String> {
+                let run = || -> Result<()> {
+                    let mut stream = TcpStream::connect(address)?;
+                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    if delay_authentication {
+                        connected.send(()).map_err(|_| "test server exited")?;
+                        std::thread::sleep(Duration::from_millis(100));
+                        stream.write_all(b"AUTH delayed")?;
+                        std::thread::sleep(Duration::from_millis(100));
+                        write_message(&mut stream, "-helper")?;
+                    } else {
+                        write_message(&mut stream, "AUTH delayed-helper")?;
+                    }
+                    if !delay_authentication {
+                        connected.send(()).map_err(|_| "test server exited")?;
+                    }
+                    let mut reader = BufReader::new(stream);
+                    assert_eq!(read_message(&mut reader)?, "ACCEPT");
+                    // The real helper performs installation work after ACCEPT.
+                    // Its result is not available in the socket immediately.
+                    std::thread::sleep(Duration::from_millis(300));
+                    write_message(
+                        reader.get_mut(),
+                        "ACTIVATE 00000000000000000000000000000001",
+                    )?;
+                    assert_eq!(read_message(&mut reader)?, "OK");
+                    std::thread::sleep(Duration::from_millis(200));
+                    write_message(reader.get_mut(), "DONE")?;
+                    Ok(())
+                };
+                run().map_err(|error| error.to_string())
+            });
+            ready.recv_timeout(Duration::from_secs(5))?;
+            let server_result = (|| -> Result<()> {
+                let mut channel = authenticated_channel(listener.accept()?.0, "delayed-helper")?
+                    .ok_or("valid delayed helper was rejected")?;
+                channel
+                    .get_mut()
+                    .set_read_timeout(Some(Duration::from_secs(2)))?;
+                assert_eq!(
+                    read_message(&mut channel)?,
+                    "ACTIVATE 00000000000000000000000000000001"
+                );
+                write_message(channel.get_mut(), "OK")?;
+                assert_eq!(read_message(&mut channel)?, "DONE");
+                Ok(())
+            })();
+            let client_result = client.join().map_err(|_| "helper fixture panicked")?;
+            server_result?;
+            client_result.map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn unauthenticated_probes_do_not_enter_the_setup_protocol() -> Result<()> {

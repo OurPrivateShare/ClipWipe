@@ -81,17 +81,17 @@ clipwipe uninstall
 
 | 系统 | 发布包 |
 | --- | --- |
-| Windows x64 | `ClipWipe-0.1.2-windows-x64.zip` |
-| Linux x64（glibc 2.34 或以上） | `ClipWipe-0.1.2-linux-x64.tar.gz` |
+| Windows x64 | `ClipWipe-0.1.3-windows-x64.zip` |
+| Linux x64（glibc 2.34 或以上） | `ClipWipe-0.1.3-linux-x64.tar.gz` |
 
-发布包位于 `dist/`，包含程序、说明和更新记录。Windows ZIP 内部目录为 `ClipWipe-0.1.2-win-x64`。Linux 包保留执行权限；单独复制二进制时可运行 `chmod +x clipwipe`。`SHA256SUMS.txt` 提供程序和压缩包的 SHA-256。
+发布包位于 `dist/`，包含程序、说明和更新记录。Windows ZIP 内部目录为 `ClipWipe-0.1.3-win-x64`。Linux 包保留执行权限；单独复制二进制时可运行 `chmod +x clipwipe`。`SHA256SUMS.txt` 提供程序和压缩包的 SHA-256。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\ClipWipe-0.1.2-windows-x64.zip
+Get-FileHash -Algorithm SHA256 .\ClipWipe-0.1.3-windows-x64.zip
 ```
 
 ```sh
-sha256sum ClipWipe-0.1.2-linux-x64.tar.gz
+sha256sum ClipWipe-0.1.3-linux-x64.tar.gz
 ```
 
 安装 Rust 和目标系统的链接工具链，运行 `cargo build --release --locked`。本机构建位于 `target/release/`，测试使用 `cargo test --locked`。
