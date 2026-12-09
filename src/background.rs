@@ -9,11 +9,15 @@ use std::time::Duration;
 pub(crate) enum WatchStart {
     Foreground,
     Background,
+    Managed(u128),
 }
 
 impl WatchStart {
     pub(crate) fn ready(self) -> Result<()> {
-        if matches!(self, Self::Background) {
+        if let Self::Managed(generation) = self {
+            crate::install::check_generation(generation)?;
+        }
+        if matches!(self, Self::Background | Self::Managed(_)) {
             reply("READY")?;
         }
         Ok(())
@@ -22,7 +26,7 @@ impl WatchStart {
     pub(crate) fn already_running(self, message: &str) -> Result<()> {
         match self {
             Self::Foreground => Err(message.into()),
-            Self::Background => Ok(reply("ALREADY")?),
+            Self::Background | Self::Managed(_) => Ok(reply("ALREADY")?),
         }
     }
 }
@@ -34,7 +38,25 @@ fn reply(message: &str) -> io::Result<()> {
 }
 
 pub(crate) fn watch(options: WatchOptions) -> Result<()> {
-    let result = crate::clipboard::watch(options, WatchStart::Background);
+    let start = match std::env::var("CLIPWIPE_GENERATION") {
+        Ok(value) => {
+            let generation = u128::from_str_radix(&value, 16)?;
+            crate::install::check_generation(generation)?;
+            WatchStart::Managed(generation)
+        }
+        Err(std::env::VarError::NotPresent) => WatchStart::Background,
+        Err(error) => return Err(error.into()),
+    };
+    run_watch(options, start)
+}
+
+pub(crate) fn managed_watch(options: WatchOptions, generation: u128) -> Result<()> {
+    crate::install::check_generation(generation)?;
+    run_watch(options, WatchStart::Managed(generation))
+}
+
+fn run_watch(options: WatchOptions, start: WatchStart) -> Result<()> {
+    let result = crate::clipboard::watch(options, start);
     if let Err(error) = &result {
         let _ = reply(&format!("ERROR {error}"));
     }
@@ -46,7 +68,11 @@ pub(crate) enum StartStatus {
     AlreadyRunning,
 }
 
-pub(crate) fn start(path: &Path, options: WatchOptions) -> Result<StartStatus> {
+pub(crate) fn start(
+    path: &Path,
+    options: WatchOptions,
+    generation: Option<u128>,
+) -> Result<StartStatus> {
     let mut command = Command::new(path);
     command
         .arg("__background-watch")
@@ -56,6 +82,11 @@ pub(crate) fn start(path: &Path, options: WatchOptions) -> Result<StartStatus> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(generation) = generation {
+        command.env("CLIPWIPE_GENERATION", format!("{generation:032x}"));
+    } else {
+        command.env_remove("CLIPWIPE_GENERATION");
+    }
 
     #[cfg(windows)]
     {

@@ -424,10 +424,14 @@ pub(super) fn run(action: Action) -> Result<()> {
             }
             acknowledge()?;
         }
-        Action::Watch(_, crate::background::WatchStart::Background) => {
+        Action::Watch(
+            _,
+            start @ (crate::background::WatchStart::Background
+            | crate::background::WatchStart::Managed(_)),
+        ) => {
             queue.roundtrip(&mut state)?;
             state.require_device()?;
-            crate::background::WatchStart::Background.ready()?;
+            start.ready()?;
         }
         Action::Watch(_, crate::background::WatchStart::Foreground) => (),
     }

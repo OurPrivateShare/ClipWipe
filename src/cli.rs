@@ -8,12 +8,12 @@ const PLATFORM_TITLE: &str = "Linux 剪贴板清理工具\n\n";
 
 #[cfg(windows)]
 const INSTALL_EXAMPLE: &str = "\
-  安装，在管理员 PowerShell 中进入解压目录后运行
+  安装或替换，也可直接双击程序；按系统提示授权
     .\\clipwipe.exe install
 ";
 #[cfg(target_os = "linux")]
 const INSTALL_EXAMPLE: &str = "\
-  安装，在解压目录运行
+  安装或替换，在解压目录运行（需要系统授权）
     sudo ./clipwipe install
 ";
 
@@ -30,7 +30,7 @@ const INSTALL_CHECK_EXAMPLE: &str = "\
 
 #[cfg(windows)]
 const UNINSTALL_EXAMPLE: &str = "\
-  卸载，在管理员终端运行
+  卸载并立即停止所有安装实例
     clipwipe uninstall
 ";
 #[cfg(target_os = "linux")]
@@ -43,14 +43,15 @@ const HELP: &[&str] = &[
     PLATFORM_TITLE,
     "\
 用法：clipwipe [命令]
+不带命令自动安装或替换，并立即清空一次、开始后台监听。
 
   clear [--mode clear|random]                  立即处理一次
   watch [--timeout 秒] [--mode clear|random]    持续监听，按 Ctrl+C 退出
-  install                                       安装到系统，供所有用户使用
-  uninstall                                     卸载系统安装
+  install                                       安装、设置全用户自启并立即监听
+  uninstall                                     关闭全用户自启、停止实例并卸载
   autostart enable [--timeout 秒] [--mode clear|random]
-                                                立即后台监听，并在以后登录时自动启动
-  autostart disable                             取消登录自启
+                                                设置全用户自启，当前桌面立即采用参数
+  autostart disable                             关闭全用户自启并立即停止所有安装实例
   -h, --help                                    显示帮助
   -V, --version                                 显示版本
 
@@ -64,11 +65,11 @@ const HELP: &[&str] = &[
     INSTALL_CHECK_EXAMPLE,
     "\n",
     "\
-  立即启动后台监听并设置当前用户登录自启，使用默认 30 秒
+  设置全用户登录自启并立即启动当前桌面监听，使用默认 30 秒
     clipwipe autostart enable
-  设置当前用户登录自启，60 秒后随机覆盖
+  设置全用户登录自启，当前桌面立即改为 60 秒后随机覆盖
     clipwipe autostart enable --timeout 60 --mode random
-  取消当前用户登录自启
+  关闭全用户登录自启，并立即停止所有安装实例
     clipwipe autostart disable
 
   立即清空 / 随机覆盖
@@ -87,7 +88,9 @@ const WATCH_HELP: &str = "用法：clipwipe watch [--timeout 秒] [--mode clear|
 const INSTALL_HELP: &[&str] = &[
     "\
 用法：clipwipe install
-将程序安装到系统，供所有用户在终端使用。
+将程序安装到系统并替换已有版本，设置所有用户登录自启。
+立即清空当前桌面剪贴板并开始后台监听，之后每次复制 30 秒后清空。
+未提权时自动请求系统授权。其他已登录桌面保留现有监听，下次登录使用新版。
 
 ",
     INSTALL_EXAMPLE,
@@ -97,16 +100,16 @@ const INSTALL_HELP: &[&str] = &[
 const UNINSTALL_HELP: &[&str] = &[
     "\
 用法：clipwipe uninstall
-卸载系统安装。先以日常用户身份关闭自己的登录自启。
-
-    clipwipe autostart disable
+关闭所有用户登录自启，立即停止所有安装实例，再卸载系统安装。
+未提权时自动请求系统授权。
 
 ",
     UNINSTALL_EXAMPLE,
 ];
 const AUTOSTART_HELP: &str = "\
-启用后会立即在当前桌面后台监听，以后登录也会自动启动。
-已有监听实例时沿用其参数，新设置用于下次登录。disable 只取消以后的登录自启。
+管理所有用户的登录自启，需要系统授权。
+enable 会替换当前桌面的安装实例，立即采用指定参数；其他桌面下次登录采用新参数。
+disable 关闭所有用户登录自启，并立即停止所有安装实例。
 
   默认 30 秒后清空
     clipwipe autostart enable
@@ -123,6 +126,8 @@ pub(crate) enum Command {
     Clear(Mode),
     Watch(WatchOptions),
     BackgroundWatch(WatchOptions),
+    AutostartWatch,
+    Activate(WatchOptions, bool),
     Install,
     Uninstall,
     Enable(WatchOptions),
@@ -134,7 +139,8 @@ pub(crate) enum Command {
 pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
     let args: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let command = match args.as_slice() {
-        [] | ["-h" | "--help" | "help"] => Command::Help(HELP),
+        [] => Command::Install,
+        ["-h" | "--help" | "help"] => Command::Help(HELP),
         ["-V" | "--version"] => Command::Version,
         ["clear", "-h" | "--help"] => Command::Help(&[CLEAR_HELP]),
         ["watch", "-h" | "--help"] => Command::Help(&[WATCH_HELP]),
@@ -147,6 +153,22 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
         ["watch", options @ ..] => Command::Watch(parse_options(options, true)?),
         ["__background-watch", options @ ..] => {
             Command::BackgroundWatch(parse_options(options, true)?)
+        }
+        ["__autostart-watch", options @ ..] => {
+            parse_options(options, true)?;
+            Command::AutostartWatch
+        }
+        ["__activate", options @ ..] => {
+            let clear = options.contains(&"--clear-first");
+            let filtered: Vec<_> = options
+                .iter()
+                .copied()
+                .filter(|arg| *arg != "--clear-first")
+                .collect();
+            if options.len() - filtered.len() > 1 {
+                return Err("--clear-first 重复".into());
+            }
+            Command::Activate(parse_options(&filtered, true)?, clear)
         }
         ["install"] => Command::Install,
         ["uninstall"] => Command::Uninstall,
@@ -211,8 +233,9 @@ mod tests {
     }
 
     #[test]
-    fn no_arguments_show_help() {
-        let Command::Help(sections) = parse_args(&[]).unwrap() else {
+    fn no_arguments_install_and_explicit_help_stays_read_only() {
+        assert_eq!(parse_args(&[]), Ok(Command::Install));
+        let Command::Help(sections) = parse_args(&["--help"]).unwrap() else {
             panic!("expected the main help");
         };
         let help = sections.concat();

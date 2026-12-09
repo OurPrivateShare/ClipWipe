@@ -102,6 +102,8 @@ fn run(command: cli::Command) -> Result<()> {
         Command::Clear(mode) => clipboard::apply(mode),
         Command::Watch(options) => clipboard::watch(options, background::WatchStart::Foreground),
         Command::BackgroundWatch(options) => background::watch(options),
+        Command::AutostartWatch => install::autostart_watch(),
+        Command::Activate(options, clear) => install::activate(options, clear),
         Command::Install => install::install(),
         Command::Uninstall => install::uninstall(),
         Command::Enable(options) => install::enable(options),
@@ -138,6 +140,18 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|argument| argument.into_string().map_err(|_| "参数必须是有效文本"))
         .collect::<std::result::Result<Vec<_>, _>>();
+    let gui = double_click_launch();
+    if let Ok(args) = &arguments
+        && args.first().is_some_and(|argument| argument == "__setup")
+    {
+        return match install::setup(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("clipwipe: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let command = match arguments
         .map_err(String::from)
         .and_then(|args| cli::parse(&args))
@@ -152,9 +166,50 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("clipwipe: {error}");
+            show_launch_error(gui, &error.to_string());
             ExitCode::FAILURE
         }
     }
+}
+
+fn double_click_launch() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        if std::env::args_os().len() == 1 {
+            let mut processes = [0u32; 2];
+            let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 2) };
+            if count <= 1 {
+                let console = unsafe { GetConsoleWindow() };
+                if !console.is_null() {
+                    unsafe {
+                        ShowWindow(console, SW_HIDE);
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn show_launch_error(gui: bool, message: &str) {
+    #[cfg(windows)]
+    if gui {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let text: Vec<_> = message.encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                windows_sys::w!("ClipWipe"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (gui, message);
 }
 
 #[cfg(test)]

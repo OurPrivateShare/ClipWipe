@@ -5,8 +5,7 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, GlobalFree, HGLOBAL, HWND,
-    SetLastError, WAIT_FAILED,
+    ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HGLOBAL, HWND, SetLastError, WAIT_FAILED,
 };
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, CountClipboardFormats, EmptyClipboard,
@@ -18,9 +17,7 @@ use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::StationsAndDesktops::{
     GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME,
 };
-use windows_sys::Win32::System::Threading::{
-    CreateMutexW, INFINITE, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
-};
+use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
@@ -314,20 +311,6 @@ fn session_mutex_name() -> io::Result<Vec<u16>> {
         mutex.push_str(&format!(".{hash:016x}"));
     }
     Ok(mutex.encode_utf16().chain(Some(0)).collect())
-}
-
-pub(crate) fn watcher_running() -> Result<bool> {
-    let name = session_mutex_name()?;
-    let raw = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
-    if raw.is_null() {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
-            return Ok(false);
-        }
-        return Err(error.into());
-    }
-    drop(unsafe { OwnedHandle::from_raw_handle(raw) });
-    Ok(true)
 }
 
 fn session_lock() -> Result<Option<OwnedHandle>> {

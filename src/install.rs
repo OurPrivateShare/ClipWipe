@@ -2,11 +2,15 @@ use crate::{Result, WatchOptions};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
-#[cfg(any(target_os = "linux", test))]
+mod runtime;
+
+#[cfg(all(test, windows))]
 fn absolute_env(name: &str) -> Result<PathBuf> {
     env::var_os(name)
         .map(PathBuf::from)
@@ -55,7 +59,7 @@ fn publish(path: &Path, data: &[u8], mode: u32) -> Result<()> {
         let _ = mode;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)?;
+        replace_file(&temporary, path)?;
         // Persist the rename before the next step publishes a new recovery record.
         #[cfg(unix)]
         sync_parent(path)?;
@@ -65,6 +69,35 @@ fn publish(path: &Path, data: &[u8], mode: u32) -> Result<()> {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+fn replace_file(temporary: &Path, path: &Path) -> Result<()> {
+    match fs::rename(temporary, path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error) if path.extension().is_some_and(|ext| ext == "exe") && regular_file(path)? => {
+            // A mapped Windows image cannot be overwritten. Retire only a verified
+            // installed image, and never schedule deletion of its public filename.
+            let hash = inspect(path, None)?.ok_or("待替换的安装文件已消失")?;
+            let retired = path.with_file_name(format!(
+                ".clipwipe-retired-{}.exe",
+                generation_text(new_generation()?)
+            ));
+            publish(
+                &record(&retired),
+                format!("{RECORD_HEADER}\n{hash}\n").as_bytes(),
+                SHARED_RECORD,
+            )?;
+            fs::rename(path, &retired)
+                .map_err(|cause| format!("无法替换已安装程序：{cause}（原覆盖错误：{error}）"))?;
+            if let Err(cause) = fs::rename(temporary, path) {
+                let _ = fs::rename(&retired, path);
+                return Err(cause.into());
+            }
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 const RECORD_HEADER: &str = "ClipWipe installed file v1";
@@ -158,59 +191,299 @@ fn check_installed(path: &Path) -> Result<()> {
     Ok(())
 }
 
+const STATE_HEADER: &str = "ClipWipe lifecycle v1";
+
+struct State {
+    generation: u128,
+    enabled: bool,
+    options: WatchOptions,
+    instances: Vec<runtime::Instance>,
+}
+
+fn new_generation() -> Result<u128> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(u128::from_le_bytes(bytes))
+}
+
+fn generation_text(generation: u128) -> String {
+    format!("{generation:032x}")
+}
+
+impl State {
+    fn decode(text: &str) -> Result<Self> {
+        let mut lines = text.splitn(6, '\n');
+        if lines.next() != Some(STATE_HEADER) {
+            return Err("无法识别生命周期记录".into());
+        }
+        let generation = lines
+            .next()
+            .filter(|value| value.len() == 32)
+            .ok_or("生命周期记录缺少操作代次")?;
+        let generation = u128::from_str_radix(generation, 16)?;
+        let enabled = match lines.next() {
+            Some("enabled") => true,
+            Some("disabled") => false,
+            _ => return Err("生命周期记录状态无效".into()),
+        };
+        let timeout = lines
+            .next()
+            .ok_or("生命周期记录缺少等待时间")?
+            .parse::<u64>()?;
+        if timeout == 0 {
+            return Err("生命周期记录的等待时间无效".into());
+        }
+        let mode = match lines.next() {
+            Some("clear") => crate::Mode::Clear,
+            Some("random") => crate::Mode::Random,
+            _ => return Err("生命周期记录的清理方式无效".into()),
+        };
+        Ok(Self {
+            generation,
+            enabled,
+            options: WatchOptions {
+                timeout: Duration::from_secs(timeout),
+                mode,
+            },
+            instances: runtime::decode(lines.next().ok_or("生命周期记录缺少实例清单")?)?,
+        })
+    }
+
+    fn encode(&self) -> String {
+        format!(
+            "{STATE_HEADER}\n{}\n{}\n{}\n{}\n{}",
+            generation_text(self.generation),
+            if self.enabled { "enabled" } else { "disabled" },
+            self.options.timeout.as_secs(),
+            self.options.mode.as_str(),
+            runtime::encode(&self.instances)
+        )
+    }
+}
+
+fn load_state(path: &Path) -> Result<Option<State>> {
+    let state = platform::state_path(path);
+    if !regular_file(&state)? {
+        return Ok(None);
+    }
+    Ok(Some(State::decode(&fs::read_to_string(state)?)?))
+}
+
+fn save_state(path: &Path, state: &State) -> Result<()> {
+    publish(
+        &platform::state_path(path),
+        state.encode().as_bytes(),
+        SHARED_RECORD,
+    )
+}
+
+fn enabled_state(path: &Path) -> Result<State> {
+    let state = load_state(path)?.ok_or("系统安装不存在或已卸载")?;
+    if !state.enabled {
+        return Err("系统自启已关闭或正在维护，取消本次后台启动".into());
+    }
+    check_installed(path)?;
+    Ok(state)
+}
+
+pub(crate) fn check_generation(generation: u128) -> Result<()> {
+    check_generation_at(&env::current_exe()?, generation)
+}
+
+fn check_generation_at(path: &Path, generation: u128) -> Result<()> {
+    if enabled_state(path)?.generation != generation {
+        return Err("安装状态已改变，取消过期的后台启动".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn autostart_watch() -> Result<()> {
+    let state = enabled_state(&env::current_exe()?)?;
+    crate::background::managed_watch(state.options, state.generation)
+}
+
+pub(crate) fn activate(options: WatchOptions, clear: bool) -> Result<()> {
+    let path = env::current_exe()?;
+    let state = enabled_state(&path)?;
+    activate_at(&path, options, clear, state.generation)
+}
+
+fn activate_at(path: &Path, options: WatchOptions, clear: bool, generation: u128) -> Result<()> {
+    check_generation_at(path, generation)?;
+    // Keep the watcher useful even if another application temporarily owns the
+    // clipboard. A failed initial clear must still be reported to the caller.
+    let cleared = if clear {
+        crate::clipboard::apply(crate::Mode::Clear)
+    } else {
+        Ok(())
+    };
+    let started = crate::background::start(path, options, Some(generation));
+    match started {
+        Ok(crate::background::StartStatus::Started) => {}
+        Ok(crate::background::StartStatus::AlreadyRunning) => {
+            return Err("当前桌面仍有其他监听实例，未能切换到本次安装的程序和参数".into());
+        }
+        Err(error) => return Err(format!("系统自启已保存，但当前桌面启动监听失败：{error}").into()),
+    }
+    cleared.map_err(|error| format!("当前桌面已开始监听，但安装时清空剪贴板失败：{error}").into())
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Install,
+    Uninstall,
+    Enable(WatchOptions),
+    Disable,
+}
+
+impl Action {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Uninstall => "uninstall",
+            Self::Enable(_) => "enable",
+            Self::Disable => "disable",
+        }
+    }
+    fn options(self) -> WatchOptions {
+        match self {
+            Self::Enable(options) => options,
+            _ => WatchOptions::default(),
+        }
+    }
+}
+
 pub(crate) fn install() -> Result<()> {
-    platform::require_admin()?;
-    let path = platform::binary()?;
-    install_at(&path)?;
-    println!("已为所有用户安装到 {}", path.display());
-    Ok(())
+    execute(Action::Install)
 }
-
-fn install_at(path: &Path) -> Result<()> {
-    let _lock = setup_lock(path)?;
-    let data = fs::read(env::current_exe()?)?;
-    platform::prepare_install(path, &data)?;
-    install_file(path, &data)?;
-    platform::finish_install(path)
-}
-
 pub(crate) fn uninstall() -> Result<()> {
-    platform::require_admin()?;
-    let path = platform::binary()?;
-    uninstall_at(&path)?;
-    println!("已卸载 ClipWipe 的系统安装。");
+    execute(Action::Uninstall)
+}
+pub(crate) fn enable(options: WatchOptions) -> Result<()> {
+    execute(Action::Enable(options))
+}
+pub(crate) fn disable() -> Result<()> {
+    execute(Action::Disable)
+}
+
+fn execute(action: Action) -> Result<()> {
+    if platform::is_admin()? {
+        let path = platform::binary()?;
+        operate_at(&path, action, std::process::id(), |_, options, clear, _| {
+            platform::activate_desktop(&path, options, clear)
+        })?;
+    } else {
+        elevated_operation(action)?;
+    }
+    println!(
+        "{}",
+        match action {
+            Action::Install => "已安装并启用所有用户登录自启，当前桌面已清空剪贴板并开始后台监听。",
+            Action::Uninstall => "已关闭所有用户登录自启、停止安装实例并卸载 ClipWipe。",
+            Action::Enable(_) => "所有用户登录自启已启用，当前桌面已采用指定参数开始后台监听。",
+            Action::Disable => "已关闭所有用户登录自启，并停止所有安装实例。",
+        }
+    );
     Ok(())
 }
 
-fn uninstall_at(path: &Path) -> Result<()> {
+fn operate_at(
+    path: &Path,
+    action: Action,
+    caller: u32,
+    mut activation: impl FnMut(&Path, WatchOptions, bool, u128) -> Result<()>,
+) -> Result<()> {
     let _lock = setup_lock(path)?;
-    let installed = inspect(path, None)?.is_some();
-    platform::prepare_uninstall(path, installed)?;
-    platform::remove_install(path, installed)?;
-    remove_if_present(&record(path))?;
-    platform::finish_uninstall(path)
-}
-
-pub(crate) fn enable(options: WatchOptions) -> Result<()> {
-    let path = platform::binary()?;
-    enable_at(&path, options)
-}
-
-fn enable_at(path: &Path, options: WatchOptions) -> Result<()> {
-    save_autostart(path, options)?;
-    let status = crate::background::start(path, options)
-        .map_err(|error| format!("登录自启已保存，但当前会话启动监听失败：{error}"))?;
-    match status {
-        crate::background::StartStatus::Started => println!(
-            "登录自启已保存，当前会话已开始后台监听（{} 秒，{}）。",
-            options.timeout.as_secs(),
-            options.mode.as_str()
-        ),
-        crate::background::StartStatus::AlreadyRunning => println!(
-            "当前会话已有监听实例，继续使用该实例的参数。已保存下次登录设置（{} 秒，{}）。",
-            options.timeout.as_secs(),
-            options.mode.as_str()
-        ),
+    let previous = load_state(path)?;
+    let options = action.options();
+    let data = if matches!(action, Action::Install) {
+        let data = fs::read(env::current_exe()?)?;
+        platform::prepare_install(path, &data)?;
+        inspect(path, Some(&digest(&data)))?;
+        Some(data)
+    } else {
+        if matches!(action, Action::Enable(_)) {
+            check_installed(path)?;
+        }
+        platform::prepare_uninstall(path, inspect(path, None)?.is_some())?;
+        None
+    };
+    let excluded = [std::process::id(), caller];
+    let mut state = State {
+        generation: new_generation()?,
+        enabled: false,
+        options,
+        instances: runtime::snapshot(
+            path,
+            previous
+                .as_ref()
+                .map_or(&[], |state| state.instances.as_slice()),
+            &excluded,
+        )?,
+    };
+    // Invalidate delayed login launches before enumerating or stopping processes.
+    save_state(path, &state)?;
+    platform::disable(path)?;
+    #[cfg(target_os = "linux")]
+    let desktop_caller = platform::desktop_caller(caller)?;
+    #[cfg(windows)]
+    let desktop_caller = caller;
+    let scope = if matches!(action, Action::Install | Action::Enable(_)) {
+        Some(desktop_caller)
+    } else {
+        None
+    };
+    runtime::stop(&state.instances, scope)?;
+    state.instances = runtime::snapshot(path, &state.instances, &excluded)?;
+    // A launch may have acquired its session lock between the inventory and
+    // publishing the disabled generation. Stop that newly observed set too,
+    // before a replacement attempts to acquire the same session lock.
+    runtime::stop(&state.instances, scope)?;
+    state.instances = runtime::snapshot(path, &state.instances, &excluded)?;
+    save_state(path, &state)?;
+    match action {
+        Action::Install | Action::Enable(_) => {
+            if let Some(data) = data {
+                install_file(path, &data)?;
+                platform::finish_install(path)?;
+            }
+            save_autostart(path, options)?;
+            state.enabled = true;
+            save_state(path, &state)?;
+            let result = activation(
+                path,
+                options,
+                matches!(action, Action::Install),
+                state.generation,
+            );
+            state.instances = runtime::snapshot(path, &state.instances, &excluded)?;
+            save_state(path, &state)?;
+            cleanup_retired(path)?;
+            result?;
+        }
+        Action::Disable => {
+            // Catch processes created while the first snapshot was being taken.
+            runtime::stop(&state.instances, None)?;
+            state.instances = runtime::snapshot(path, &state.instances, &excluded)?;
+            if !state.instances.is_empty() {
+                return Err("仍有安装实例未能退出".into());
+            }
+            save_state(path, &state)?;
+            cleanup_retired(path)?;
+        }
+        Action::Uninstall => {
+            let installed = inspect(path, None)?.is_some();
+            platform::remove_install(path, installed)?;
+            remove_if_present(&record(path))?;
+            let remaining = runtime::snapshot(path, &state.instances, &excluded)?;
+            runtime::stop(&remaining, None)?;
+            if !runtime::snapshot(path, &remaining, &excluded)?.is_empty() {
+                return Err("程序文件已撤销，但仍有安装实例未能退出，请重试卸载".into());
+            }
+            cleanup_retired(path)?;
+            remove_if_present(&platform::state_path(path))?;
+            platform::finish_uninstall(path)?;
+        }
     }
     Ok(())
 }
@@ -220,11 +493,244 @@ fn save_autostart(path: &Path, options: WatchOptions) -> Result<()> {
     platform::enable(path, options)
 }
 
-pub(crate) fn disable() -> Result<()> {
-    let path = platform::binary()?;
-    platform::disable(&path)?;
-    println!("已禁用当前用户登录自启。");
+// File-only entry points keep the private-hive tests independent of a desktop.
+#[cfg(all(test, windows))]
+fn install_at(path: &Path) -> Result<()> {
+    operate_at(path, Action::Install, std::process::id(), |_, _, _, _| {
+        Ok(())
+    })
+}
+#[cfg(all(test, windows))]
+fn uninstall_at(path: &Path) -> Result<()> {
+    operate_at(path, Action::Uninstall, std::process::id(), |_, _, _, _| {
+        Ok(())
+    })
+}
+#[cfg(all(test, windows))]
+fn enable_at(path: &Path, options: WatchOptions) -> Result<()> {
+    operate_at(
+        path,
+        Action::Enable(options),
+        std::process::id(),
+        activate_at,
+    )
+}
+
+fn cleanup_retired(binary: &Path) -> Result<()> {
+    let Some(parent) = binary.parent() else {
+        return Ok(());
+    };
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(token) = name
+            .strip_prefix(".clipwipe-retired-")
+            .and_then(|name| name.strip_suffix(".exe"))
+        else {
+            continue;
+        };
+        if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        if inspect(&path, None)?.is_none() {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => remove_if_present(&record(&path))?,
+            // A different logged-in desktop may still be using the old image.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     Ok(())
+}
+
+fn read_message(reader: &mut BufReader<TcpStream>) -> Result<String> {
+    let mut line = String::new();
+    let bytes = reader.by_ref().take(16_385).read_line(&mut line)?;
+    if bytes == 0 || bytes > 16_384 || !line.ends_with('\n') {
+        return Err("安装进程通信中断或消息无效".into());
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn write_message(stream: &mut TcpStream, text: &str) -> Result<()> {
+    if text.contains(['\r', '\n']) {
+        return Err("安装回执包含无效换行".into());
+    }
+    writeln!(stream, "{text}")?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn authenticated_channel(stream: TcpStream, token: &str) -> Result<Option<BufReader<TcpStream>>> {
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let mut reader = BufReader::new(stream);
+    // Port probes, EOF and malformed pre-authentication messages are unrelated
+    // to this operation; they must not abort an authorized installation.
+    if !read_message(&mut reader).is_ok_and(|message| message == format!("AUTH {token}")) {
+        return Ok(None);
+    }
+    write_message(reader.get_mut(), "ACCEPT")?;
+    Ok(Some(reader))
+}
+
+fn elevated_operation(action: Action) -> Result<()> {
+    use std::ffi::OsString;
+    use std::sync::mpsc;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let token = generation_text(new_generation()?);
+    let args: Vec<OsString> = [
+        "__setup".to_owned(),
+        action.name().to_owned(),
+        std::process::id().to_string(),
+        listener.local_addr()?.port().to_string(),
+        token.clone(),
+        action.options().timeout.as_secs().to_string(),
+        action.options().mode.as_str().to_owned(),
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = platform::elevate(&args).map_err(|error| error.to_string());
+        let _ = sender.send(result);
+    });
+    // Authentication can require human input. The helper's process result ends
+    // this wait immediately when authorization is cancelled or unavailable.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut channel = loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if let Some(reader) = authenticated_channel(stream, &token)? {
+                    break reader;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error.into()),
+        }
+        if let Ok(result) = receiver.try_recv() {
+            result.map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            return Err("提权进程没有返回安装结果".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("等待系统授权超时".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    channel
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(120)))?;
+    let result: Result<()> = loop {
+        let message = read_message(&mut channel)?;
+        if let Some(value) = message.strip_prefix("ACTIVATE ") {
+            let generation = u128::from_str_radix(value, 16)?;
+            let path = platform::binary()?;
+            let activated = activate_at(
+                &path,
+                action.options(),
+                matches!(action, Action::Install),
+                generation,
+            );
+            let reply = match activated {
+                Ok(()) => "OK".to_owned(),
+                Err(error) => format!("ERROR {}", single_line(&error.to_string())),
+            };
+            write_message(channel.get_mut(), &reply)?;
+        } else if message == "DONE" {
+            break Ok(());
+        } else if let Some(error) = message.strip_prefix("ERROR ") {
+            break Err(error.to_string().into());
+        } else {
+            return Err("收到无效的安装回执".into());
+        }
+    };
+    let helper = receiver
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|_| "提权进程未按时退出")?;
+    result?;
+    helper.map_err(|error| error.into())
+}
+
+fn single_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
+
+pub(crate) fn setup(arguments: &[String]) -> Result<()> {
+    platform::require_admin()?;
+    let [name, caller, port, token, timeout, mode] = arguments else {
+        return Err("内部安装参数无效".into());
+    };
+    if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("内部安装认证无效".into());
+    }
+    let options = WatchOptions {
+        timeout: Duration::from_secs(
+            timeout
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or("等待时间无效")?,
+        ),
+        mode: match mode.as_str() {
+            "clear" => crate::Mode::Clear,
+            "random" => crate::Mode::Random,
+            _ => return Err("清理方式无效".into()),
+        },
+    };
+    let action = match name.as_str() {
+        "install" => Action::Install,
+        "uninstall" => Action::Uninstall,
+        "enable" => Action::Enable(options),
+        "disable" => Action::Disable,
+        _ => return Err("内部安装操作无效".into()),
+    };
+    let stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port.parse::<u16>()?))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut channel = BufReader::new(stream);
+    write_message(channel.get_mut(), &format!("AUTH {token}"))?;
+    if read_message(&mut channel)? != "ACCEPT" {
+        return Err("安装父进程未确认通信，未执行系统操作".into());
+    }
+    let path = platform::binary()?;
+    let result = operate_at(
+        &path,
+        action,
+        caller.parse::<u32>()?,
+        |_, _, _, generation| {
+            write_message(
+                channel.get_mut(),
+                &format!("ACTIVATE {}", generation_text(generation)),
+            )?;
+            match read_message(&mut channel)?.as_str() {
+                "OK" => Ok(()),
+                error => Err(error
+                    .strip_prefix("ERROR ")
+                    .unwrap_or("桌面进程未确认启动成功")
+                    .to_owned()
+                    .into()),
+            }
+        },
+    );
+    let message = match &result {
+        Ok(()) => "DONE".to_owned(),
+        Err(error) => format!("ERROR {}", single_line(&error.to_string())),
+    };
+    write_message(channel.get_mut(), &message)?;
+    result
 }
 
 fn setup_lock(binary: &Path) -> Result<fs::File> {
@@ -245,952 +751,102 @@ fn setup_lock(binary: &Path) -> Result<fs::File> {
 }
 
 #[cfg(target_os = "linux")]
-mod platform {
-    use super::*;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    const HEADER: &str = "[Desktop Entry]\n# Managed by ClipWipe\n";
-
-    pub(super) fn binary() -> Result<PathBuf> {
-        Ok(PathBuf::from("/usr/local/bin/clipwipe"))
-    }
-
-    pub(super) fn require_admin() -> Result<()> {
-        // SAFETY: geteuid has no arguments or preconditions.
-        if unsafe { libc::geteuid() } != 0 {
-            return Err("系统安装和卸载需要 root 权限，请使用 sudo。".into());
-        }
-        Ok(())
-    }
-
-    pub(super) fn setup_directory(binary: &Path) -> Result<&Path> {
-        let directory = binary.parent().ok_or("安装路径缺少父目录")?;
-        let ancestors: Vec<_> = directory.ancestors().collect();
-        for ancestor in ancestors.into_iter().rev() {
-            let metadata = match fs::symlink_metadata(ancestor) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir(ancestor)?;
-                    fs::set_permissions(ancestor, fs::Permissions::from_mode(0o755))?;
-                    fs::symlink_metadata(ancestor)?
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let mode = metadata.mode();
-            if !metadata.is_dir() || metadata.uid() != 0 || mode & 0o022 != 0 || mode & 0o001 == 0 {
-                return Err(format!(
-                    "系统安装目录需要由 root 管理且允许所有用户访问：{}",
-                    ancestor.display()
-                )
-                .into());
-            }
-        }
-        Ok(directory)
-    }
-
-    fn desktop() -> Result<PathBuf> {
-        let config = match env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
-            Some(path) if path.is_absolute() => path,
-            _ => absolute_env("HOME")?.join(".config"),
-        };
-        Ok(config.join("autostart/clipwipe.desktop"))
-    }
-
-    fn quote_exec(path: &Path) -> Result<String> {
-        let raw = path.to_str().ok_or("自启要求可执行文件路径使用 UTF-8")?;
-        if raw.contains('=') || raw.chars().any(char::is_control) {
-            return Err("XDG 自启不支持包含等号或控制字符的可执行文件路径".into());
-        }
-        let mut result = String::from("\"");
-        for ch in raw.chars() {
-            // Desktop entry string escaping is decoded before Exec argument quoting.
-            match ch {
-                '\\' => result.push_str("\\\\\\\\"),
-                '"' | '$' | '\u{60}' => {
-                    result.push_str("\\\\");
-                    result.push(ch);
-                }
-                '%' => result.push_str("%%"),
-                _ => result.push(ch),
-            }
-        }
-        result.push('"');
-        Ok(result)
-    }
-
-    fn own_desktop(path: &Path) -> Result<bool> {
-        if !regular_file(path)? {
-            return Ok(false);
-        }
-        if !fs::read_to_string(path)?.starts_with(HEADER) {
-            return Err(format!("同名自启文件由其他程序管理：{}", path.display()).into());
-        }
-        Ok(true)
-    }
-
-    pub(super) fn enable(path: &Path, options: WatchOptions) -> Result<()> {
-        let file = desktop()?;
-        own_desktop(&file)?;
-        let exec = quote_exec(path)?;
-        let try_exec = path
-            .to_str()
-            .expect("quote_exec checks UTF-8")
-            .replace('\\', "\\\\");
-        let content = format!(
-            "{HEADER}Type=Application\nName=ClipWipe\nTryExec={try_exec}\nExec={exec} watch --timeout {} --mode {}\nTerminal=false\n",
-            options.timeout.as_secs(),
-            options.mode.as_str()
-        );
-        publish(&file, content.as_bytes(), 0o600)
-    }
-    pub(super) fn disable(_: &Path) -> Result<()> {
-        let file = desktop()?;
-        if own_desktop(&file)? {
-            fs::remove_file(file)?;
-        }
-        Ok(())
-    }
-    pub(super) fn prepare_install(_: &Path, _: &[u8]) -> Result<()> {
-        Ok(())
-    }
-    pub(super) fn finish_install(path: &Path) -> Result<()> {
-        if !env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .any(|entry| Some(entry.as_path()) == path.parent())
-        {
-            println!("当前终端的 PATH 缺少 /usr/local/bin，可直接运行 /usr/local/bin/clipwipe。");
-        }
-        Ok(())
-    }
-    pub(super) fn prepare_uninstall(_: &Path, _: bool) -> Result<()> {
-        Ok(())
-    }
-    pub(super) fn remove_install(path: &Path, _: bool) -> Result<()> {
-        remove_if_present(path)
-    }
-    pub(super) fn finish_uninstall(_: &Path) -> Result<()> {
-        Ok(())
-    }
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        #[test]
-        fn exec_escapes_both_desktop_entry_and_argument_syntax() {
-            assert_eq!(
-                quote_exec(Path::new("/a b/10%/$x\"\\")).unwrap(),
-                "\"/a b/10%%/\\\\$x\\\\\"\\\\\\\\\""
-            );
-        }
-    }
-}
+#[path = "install/linux.rs"]
+mod platform;
 
 #[cfg(windows)]
-mod platform {
-    use super::*;
-    use std::{
-        ffi::{CStr, OsString, c_void},
-        os::windows::{
-            ffi::OsStringExt,
-            fs::MetadataExt,
-            io::{AsRawHandle, FromRawHandle, OwnedHandle},
-            process::CommandExt,
-        },
-        process::{Command, Stdio},
-        ptr,
-    };
-    use windows_sys::Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, FreeLibrary, HANDLE, HMODULE},
-        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
-        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
-        System::{
-            Com::COINIT_APARTMENTTHREADED,
-            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-            Registry::*,
-            SystemInformation::GetSystemDirectoryW,
-            Threading::{GetCurrentProcess, OpenProcessToken},
-        },
-        UI::{
-            Shell::FOLDERID_ProgramFiles,
-            WindowsAndMessaging::{
-                HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
-            },
-        },
-    };
-    use windows_sys::core::{GUID, HRESULT, PWSTR};
-
-    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    const ENVIRONMENT: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
-    const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clipwipe-startup.exe"));
-    const PATH_CREATED: &str = "ClipWipe created system PATH v1";
-    const PATH_EXTENDED: &str = "ClipWipe extended system PATH v1";
-    type Value = (String, REG_VALUE_TYPE);
-
-    pub(super) fn require_admin() -> Result<()> {
-        let mut handle = ptr::null_mut();
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let token = unsafe { OwnedHandle::from_raw_handle(handle) };
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut written = 0;
-        if unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenElevation,
-                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut written,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        if elevation.TokenIsElevated == 0 {
-            return Err("系统安装和卸载需要管理员权限，请以管理员身份打开终端。".into());
-        }
-        Ok(())
-    }
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain([0]).collect()
-    }
-    fn status(code: u32) -> Result<()> {
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::from_raw_os_error(code as i32).into())
-        }
-    }
-
-    fn read_value(root: HKEY, subkey: &str, name: &str) -> Result<Option<Value>> {
-        let (key, name) = (wide(subkey), wide(name));
-        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
-        let mut data = vec![0u16; 256];
-        loop {
-            let mut size = (data.len() * 2) as u32;
-            let mut kind = 0;
-            let result = unsafe {
-                RegGetValueW(
-                    root,
-                    key.as_ptr(),
-                    name.as_ptr(),
-                    flags,
-                    &mut kind,
-                    data.as_mut_ptr().cast(),
-                    &mut size,
-                )
-            };
-            if result == ERROR_FILE_NOT_FOUND {
-                return Ok(None);
-            }
-            if result == ERROR_MORE_DATA {
-                data.resize((size as usize).div_ceil(2).max(data.len() + 1), 0);
-                continue;
-            }
-            status(result)?;
-            let units = &data[..size as usize / 2];
-            let units = units.strip_suffix(&[0]).unwrap_or(units);
-            if units.contains(&0) {
-                return Err("注册表字符串包含内嵌空字符".into());
-            }
-            return Ok(Some((String::from_utf16(units)?, kind)));
-        }
-    }
-
-    struct OpenKey(HKEY);
-    impl Drop for OpenKey {
-        fn drop(&mut self) {
-            unsafe {
-                RegCloseKey(self.0);
-            }
-        }
-    }
-    fn change_value(
-        root: HKEY,
-        subkey: &str,
-        name: &str,
-        value: Option<(&str, REG_VALUE_TYPE)>,
-    ) -> Result<()> {
-        let mut key = ptr::null_mut();
-        let subkey = wide(subkey);
-        if value.is_some() {
-            status(unsafe {
-                RegCreateKeyExW(
-                    root,
-                    subkey.as_ptr(),
-                    0,
-                    ptr::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_SET_VALUE,
-                    ptr::null(),
-                    &mut key,
-                    ptr::null_mut(),
-                )
-            })?;
-        } else {
-            let result =
-                unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key) };
-            if result == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            status(result)?;
-        }
-        let key = OpenKey(key);
-        let name = wide(name);
-        if let Some((text, kind)) = value {
-            let data = wide(text);
-            status(unsafe {
-                RegSetValueExW(
-                    key.0,
-                    name.as_ptr(),
-                    0,
-                    kind,
-                    data.as_ptr().cast(),
-                    (data.len() * 2) as u32,
-                )
-            })
-        } else {
-            let result = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
-            if result == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            status(result)
-        }
-    }
-
-    type LibraryProc = unsafe extern "system" fn() -> isize;
-
-    struct SystemLibrary(HMODULE);
-
-    impl SystemLibrary {
-        fn load(name: &str) -> Result<Self> {
-            let filename = wide(name);
-            let module = unsafe {
-                LoadLibraryExW(
-                    filename.as_ptr(),
-                    ptr::null_mut(),
-                    LOAD_LIBRARY_SEARCH_SYSTEM32,
-                )
-            };
-            if module.is_null() {
-                return Err(
-                    format!("无法加载系统库 {name}：{}", io::Error::last_os_error()).into(),
-                );
-            }
-            Ok(Self(module))
-        }
-
-        fn symbol(&self, name: &CStr) -> Result<LibraryProc> {
-            unsafe { GetProcAddress(self.0, name.as_ptr().cast()) }.ok_or_else(|| {
-                format!(
-                    "无法加载系统函数 {}：{}",
-                    name.to_string_lossy(),
-                    io::Error::last_os_error()
-                )
-                .into()
-            })
-        }
-    }
-
-    impl Drop for SystemLibrary {
-        fn drop(&mut self) {
-            unsafe { FreeLibrary(self.0) };
-        }
-    }
-
-    pub(super) fn binary() -> Result<PathBuf> {
-        type GetKnownFolderPath =
-            unsafe extern "system" fn(*const GUID, u32, HANDLE, *mut PWSTR) -> HRESULT;
-        type InitializeCom = unsafe extern "system" fn(*const c_void, u32) -> HRESULT;
-        type UninitializeCom = unsafe extern "system" fn();
-        type FreeComMemory = unsafe extern "system" fn(*const c_void);
-
-        // Keep shell and COM loading on the setup path. Clipboard commands use neither.
-        let shell = SystemLibrary::load("shell32.dll")?;
-        let ole = SystemLibrary::load("ole32.dll")?;
-        // SAFETY: Each export is bound to its Win32 ABI, and both modules remain loaded.
-        let (get_folder, initialize, uninitialize, free) = unsafe {
-            (
-                std::mem::transmute::<LibraryProc, GetKnownFolderPath>(
-                    shell.symbol(c"SHGetKnownFolderPath")?,
-                ),
-                std::mem::transmute::<LibraryProc, InitializeCom>(ole.symbol(c"CoInitializeEx")?),
-                std::mem::transmute::<LibraryProc, UninitializeCom>(ole.symbol(c"CoUninitialize")?),
-                std::mem::transmute::<LibraryProc, FreeComMemory>(ole.symbol(c"CoTaskMemFree")?),
-            )
-        };
-        let init = unsafe { initialize(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-        if init < 0 {
-            return Err(format!("无法初始化 Windows COM：0x{init:08X}").into());
-        }
-        let mut raw = ptr::null_mut();
-        let status = unsafe { get_folder(&FOLDERID_ProgramFiles, 0, ptr::null_mut(), &mut raw) };
-        let result = if status < 0 || raw.is_null() {
-            Err(format!("无法定位 Program Files：0x{status:08X}").into())
-        } else {
-            // SHGetKnownFolderPath returns a NUL-terminated UTF-16 string.
-            let length = (0..)
-                .take_while(|&offset| unsafe { *raw.add(offset) != 0 })
-                .count();
-            let path = PathBuf::from(OsString::from_wide(unsafe {
-                std::slice::from_raw_parts(raw, length)
-            }));
-            if path.is_absolute() {
-                Ok(path.join(r"ClipWipe\clipwipe.exe"))
-            } else {
-                Err("Program Files 的路径不是绝对路径。".into())
-            }
-        };
-        unsafe {
-            free(raw.cast());
-            uninitialize();
-        }
-        result
-    }
-
-    fn inspect_directory(path: &Path) -> Result<bool> {
-        match fs::symlink_metadata(path) {
-            Ok(meta)
-                if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 =>
-            {
-                Ok(true)
-            }
-            Ok(_) => Err(format!("系统安装需要普通目录：{}", path.display()).into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    pub(super) fn setup_directory(binary: &Path) -> Result<&Path> {
-        let install_dir = binary.parent().ok_or("安装路径缺少父目录")?;
-        let program_files = install_dir.parent().ok_or("找不到 Program Files 目录")?;
-        if !inspect_directory(program_files)? {
-            return Err("找不到 Program Files 目录。".into());
-        }
-        inspect_directory(install_dir)?;
-        Ok(program_files)
-    }
-    fn helper(binary: &Path) -> PathBuf {
-        binary.with_file_name("clipwipe-startup.exe")
-    }
-    fn path_record(binary: &Path) -> PathBuf {
-        binary.with_file_name(".clipwipe-system-path")
-    }
-    fn directory(binary: &Path) -> Result<&str> {
-        let dir = binary
-            .parent()
-            .and_then(Path::to_str)
-            .ok_or("安装路径需要有效 Unicode 文本")?;
-        if dir.contains([';', '%']) {
-            return Err("安装路径包含 PATH 不支持的分隔符或变量标记".into());
-        }
-        Ok(dir)
-    }
-
-    fn owned_run(binary: &Path) -> Result<bool> {
-        let Some((existing, kind)) = read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")? else {
-            return Ok(false);
-        };
-        let prefix = format!("\"{}\" --timeout ", helper(binary).display());
-        let valid = existing
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.split_once(" --mode "))
-            .is_some_and(|(seconds, mode)| {
-                seconds.parse::<u64>().is_ok_and(|n| n > 0) && matches!(mode, "clear" | "random")
-            });
-        if !valid || kind != REG_SZ {
-            return Err("注册表中同名的 ClipWipe 启动项由其他程序管理".into());
-        }
-        Ok(true)
-    }
-    pub(super) fn enable(binary: &Path, options: WatchOptions) -> Result<()> {
-        check_installed(&helper(binary))?;
-        owned_run(binary)?;
-        let command = format!(
-            "\"{}\" --timeout {} --mode {}",
-            helper(binary).display(),
-            options.timeout.as_secs(),
-            options.mode.as_str()
-        );
-        if command.encode_utf16().count() > 259 {
-            return Err("启动命令超出 Windows Run 项的 260 字符限制".into());
-        }
-        change_value(HKEY_CURRENT_USER, RUN, "ClipWipe", Some((&command, REG_SZ)))
-    }
-    pub(super) fn disable(binary: &Path) -> Result<()> {
-        if owned_run(binary)? {
-            change_value(HKEY_CURRENT_USER, RUN, "ClipWipe", None)?;
-        }
-        Ok(())
-    }
-
-    fn matching_path(entry: &str, directory: &str) -> bool {
-        let trimmed = entry.trim_matches('"').trim_end_matches(['\\', '/']);
-        trimmed.replace('/', "\\").eq_ignore_ascii_case(directory)
-    }
-
-    fn created_path_value(binary: &Path) -> Result<Option<bool>> {
-        let record = path_record(binary);
-        if !regular_file(&record)? {
-            return Ok(None);
-        }
-        match fs::read_to_string(&record)?.as_str() {
-            PATH_CREATED => Ok(Some(true)),
-            PATH_EXTENDED => Ok(Some(false)),
-            _ => Err(format!("无法识别 PATH 安装记录：{}", record.display()).into()),
-        }
-    }
-
-    fn notify_path() {
-        #[cfg(test)]
-        if env::var_os("CLIPWIPE_HIVE_TEST").is_some() {
-            return;
-        }
-        let environment = wide("Environment");
-        unsafe {
-            SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                0,
-                environment.as_ptr() as isize,
-                SMTO_ABORTIFHUNG,
-                250,
-                ptr::null_mut(),
-            );
-        }
-    }
-    fn without_path_entry(current: &str, directory: &str) -> Option<String> {
-        let mut entries: Vec<_> = current.split(';').collect();
-        let index = entries
-            .iter()
-            .rposition(|entry| matching_path(entry, directory))?;
-        entries.remove(index);
-        Some(entries.join(";"))
-    }
-
-    fn with_path_entry(current: &str, directory: &str) -> Result<Option<String>> {
-        if current
-            .split(';')
-            .any(|entry| matching_path(entry, directory))
-        {
-            return Ok(None);
-        }
-        let updated = if current.is_empty() {
-            directory.to_owned()
-        } else {
-            format!("{current};{directory}")
-        };
-        if updated.encode_utf16().count() >= 32767 {
-            return Err("系统 PATH 已达到 Windows 长度限制".into());
-        }
-        Ok(Some(updated))
-    }
-
-    fn update_path(binary: &Path, install: bool) -> Result<()> {
-        let dir = directory(binary)?;
-        let created = created_path_value(binary)?;
-        if !install && created.is_none() {
-            return Ok(());
-        }
-        let current = read_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path")?;
-        let missing = current.is_none();
-        let (current, kind) = current.unwrap_or_else(|| (String::new(), REG_EXPAND_SZ));
-        if install {
-            let Some(new) = with_path_entry(&current, dir)? else {
-                return Ok(());
-            };
-            if created.is_none() {
-                let marker = if missing { PATH_CREATED } else { PATH_EXTENDED };
-                publish(&path_record(binary), marker.as_bytes(), SHARED_RECORD)?;
-            }
-            change_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path", Some((&new, kind)))?;
-        } else {
-            if let Some(new) = without_path_entry(&current, dir) {
-                change_value(
-                    HKEY_LOCAL_MACHINE,
-                    ENVIRONMENT,
-                    "Path",
-                    if new.is_empty() && created == Some(true) {
-                        None
-                    } else {
-                        Some((&new, kind))
-                    },
-                )?;
-            }
-            remove_if_present(&path_record(binary))?;
-        }
-        notify_path();
-        Ok(())
-    }
-
-    fn idle() -> Result<()> {
-        if crate::windows::watcher_running()? {
-            return Err(
-                "请先在监听窗口按 Ctrl+C，或在任务管理器结束当前用户的常驻 clipwipe.exe，再重试。"
-                    .into(),
-            );
-        }
-        Ok(())
-    }
-    pub(super) fn prepare_install(path: &Path, bytes: &[u8]) -> Result<()> {
-        let new = digest(bytes);
-        if inspect(path, Some(&new))?.is_some_and(|old| old != new) {
-            idle()?;
-        }
-        inspect(&helper(path), Some(&digest(LAUNCHER)))?;
-        created_path_value(path)?;
-        let directory = directory(path)?;
-        let current = read_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path")?;
-        let _ = with_path_entry(current.as_ref().map_or("", |(value, _)| value), directory)?;
-        Ok(())
-    }
-    pub(super) fn finish_install(path: &Path) -> Result<()> {
-        install_file(&helper(path), LAUNCHER)?;
-        update_path(path, true)?;
-        println!("请从开始菜单重新打开终端，然后运行 clipwipe --version。");
-        Ok(())
-    }
-    pub(super) fn prepare_uninstall(path: &Path, installed: bool) -> Result<()> {
-        inspect(&helper(path), None)?;
-        if created_path_value(path)?.is_some() {
-            read_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path")?;
-        }
-        if installed {
-            idle()?;
-        }
-        Ok(())
-    }
-
-    fn retire_current(path: &Path) -> Result<()> {
-        let parent = path.parent().ok_or("安装目录无效")?;
-        let retired = temporary_path(parent.parent().ok_or("安装目录缺少上级目录")?)?;
-        let mut directory = vec![0; 260];
-        let length = unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) };
-        if length == 0 || length as usize >= directory.len() {
-            return Err("无法定位 Windows 系统目录。".into());
-        }
-        let powershell = PathBuf::from(OsString::from_wide(&directory[..length as usize]))
-            .join(r"WindowsPowerShell\v1.0\powershell.exe");
-        let script = r#"
-            try {
-                $owner = [Diagnostics.Process]::GetProcessById([int]$env:CLIPWIPE_PARENT)
-                $null = $owner.WaitForExit(60000)
-                $owner.Dispose()
-            } catch { }
-            for ($attempt = 0; $attempt -lt 100; $attempt++) {
-                try { [IO.File]::Delete($env:CLIPWIPE_RETIRED); break }
-                catch { [Threading.Thread]::Sleep(100) }
-            }
-        "#;
-        // Start cleanup before moving the mapped image, so an interruption cannot skip cleanup.
-        // Only the retired name is removed, even if the user reinstalls immediately.
-        Command::new(powershell)
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                script,
-            ])
-            .env("CLIPWIPE_RETIRED", &retired)
-            .env("CLIPWIPE_PARENT", std::process::id().to_string())
-            .creation_flags(0x0800_0000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        fs::rename(path, &retired)?;
-        Ok(())
-    }
-    pub(super) fn remove_install(path: &Path, installed: bool) -> Result<()> {
-        if installed && let Err(err) = fs::remove_file(path) {
-            if fs::canonicalize(env::current_exe()?)? == fs::canonicalize(path)? {
-                retire_current(path)?;
-            } else {
-                return Err(
-                    format!("无法删除安装文件，请结束使用该文件的进程再重试：{err}").into(),
-                );
-            }
-        }
-        remove_if_present(&helper(path))?;
-        remove_if_present(&record(&helper(path)))?;
-        update_path(path, false)
-    }
-    pub(super) fn finish_uninstall(path: &Path) -> Result<()> {
-        match fs::remove_dir(path.parent().expect("fixed install location")) {
-            Ok(()) => Ok(()),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                ) =>
-            {
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::os::windows::ffi::OsStrExt;
-
-        // The external fixture owns the window station, test directory and watcher cleanup.
-        #[test]
-        #[ignore = "requires a disposable window station and staged release executable"]
-        fn enable_immediately_in_private_station() -> Result<()> {
-            use windows_sys::Win32::System::StationsAndDesktops::{
-                GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
-            };
-            let mut flags = USEROBJECTFLAGS::default();
-            let ok = unsafe {
-                GetUserObjectInformationW(
-                    GetProcessWindowStation(),
-                    UOI_FLAGS,
-                    (&mut flags as *mut USEROBJECTFLAGS).cast(),
-                    size_of::<USEROBJECTFLAGS>() as u32,
-                    ptr::null_mut(),
-                )
-            };
-            assert!(
-                ok != 0 && flags.dwFlags & 1 == 0,
-                "a noninteractive window station is required"
-            );
-            let root = absolute_env("CLIPWIPE_ACTIVATION_FIXTURE")?;
-            let binary = root.join("clipwipe.exe");
-            install_file(&binary, &fs::read(&binary)?)?;
-            install_file(&helper(&binary), LAUNCHER)?;
-            let hive: Vec<_> = root
-                .join("autostart-test.dat")
-                .as_os_str()
-                .encode_wide()
-                .chain([0])
-                .collect();
-            let mut key = ptr::null_mut();
-            status(unsafe {
-                RegLoadAppKeyW(
-                    hive.as_ptr(),
-                    &mut key,
-                    KEY_ALL_ACCESS,
-                    REG_PROCESS_APPKEY,
-                    0,
-                )
-            })?;
-            let key = OpenKey(key);
-            status(unsafe { RegOverridePredefKey(HKEY_CURRENT_USER, key.0) })?;
-            let opts = WatchOptions {
-                timeout: std::time::Duration::from_secs(1),
-                mode: crate::Mode::Random,
-            };
-            enable_at(&binary, opts)?;
-            enable_at(&binary, opts)?;
-            assert!(owned_run(&binary)?);
-            status(unsafe { RegOverridePredefKey(HKEY_CURRENT_USER, ptr::null_mut()) })?;
-            Ok(())
-        }
-
-        #[test]
-        fn retired_running_image_preserves_an_immediate_reinstall() -> Result<()> {
-            let executable = env::current_exe()?;
-            if let Some(root) = env::var_os("CLIPWIPE_SELF_REMOVE_TEST") {
-                let target = PathBuf::from(root).join("app").join("clipwipe.exe");
-                assert_eq!(target.canonicalize()?, executable.canonicalize()?);
-                retire_current(&executable)?;
-                fs::write(target, b"reinstalled")?;
-                return Ok(());
-            }
-            let root = temporary_path(&env::temp_dir())?;
-            let app = root.join("app");
-            fs::create_dir(&root)?;
-            fs::create_dir(&app)?;
-            let binary = app.join("clipwipe.exe");
-            fs::copy(executable, &binary)?;
-            let result = Command::new(&binary)
-                .args(["--exact", "install::platform::tests::retired_running_image_preserves_an_immediate_reinstall", "--nocapture"])
-                .env("CLIPWIPE_SELF_REMOVE_TEST", &root)
-                .output()?;
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while fs::read_dir(&root)?.count() > 1 && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            assert_eq!(fs::read_dir(&root)?.count(), 1, "retired image remains");
-            assert_eq!(fs::read(&binary)?, b"reinstalled");
-            fs::remove_file(binary)?;
-            fs::remove_dir(app)?;
-            fs::remove_dir(root)?;
-            Ok(())
-        }
-
-        #[test]
-        fn installs_and_configures_login_in_private_registry_hive() -> Result<()> {
-            // Run the registry redirection in an isolated process. RegOverridePredefKey
-            // affects that process only, and RegLoadAppKey creates a private disk hive.
-            if env::var_os("CLIPWIPE_HIVE_TEST").is_none() {
-                let temp = temporary_path(&env::temp_dir())?;
-                fs::create_dir(&temp)?;
-                let result = Command::new(env::current_exe()?)
-                    .args(["--exact", "install::platform::tests::installs_and_configures_login_in_private_registry_hive", "--nocapture"])
-                    .env("CLIPWIPE_HIVE_TEST", &temp)
-                    .output()?;
-                fs::remove_dir_all(temp)?;
-                assert!(
-                    result.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&result.stderr)
-                );
-                assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
-                return Ok(());
-            }
-            let temp = absolute_env("CLIPWIPE_HIVE_TEST")?;
-            let binary = temp.join(r"ClipWipe\clipwipe.exe");
-            assert_ne!(super::binary()?, binary);
-            let open_hive = |name| -> Result<OpenKey> {
-                let hive: Vec<u16> = temp
-                    .join(name)
-                    .as_os_str()
-                    .encode_wide()
-                    .chain([0])
-                    .collect();
-                let mut key = ptr::null_mut();
-                status(unsafe {
-                    RegLoadAppKeyW(
-                        hive.as_ptr(),
-                        &mut key,
-                        KEY_ALL_ACCESS,
-                        REG_PROCESS_APPKEY,
-                        0,
-                    )
-                })?;
-                Ok(OpenKey(key))
-            };
-            let machine = open_hive("machine.dat")?;
-            let user = open_hive("user.dat")?;
-            status(unsafe { RegOverridePredefKey(HKEY_LOCAL_MACHINE, machine.0) })?;
-            status(unsafe { RegOverridePredefKey(HKEY_CURRENT_USER, user.0) })?;
-            let original = r"%SystemRoot%\System32;;C:\tools";
-            let user_path = r"%USERPROFILE%\bin";
-            let full_path = "x".repeat(32760);
-            change_value(
-                HKEY_LOCAL_MACHINE,
-                ENVIRONMENT,
-                "Path",
-                Some((&full_path, REG_EXPAND_SZ)),
-            )?;
-            assert!(install_at(&binary).is_err());
-            assert!(!binary.exists());
-            assert!(!helper(&binary).exists());
-            assert!(!record(&binary).exists());
-            change_value(
-                HKEY_LOCAL_MACHINE,
-                ENVIRONMENT,
-                "Path",
-                Some((original, REG_EXPAND_SZ)),
-            )?;
-            change_value(
-                HKEY_CURRENT_USER,
-                "Environment",
-                "Path",
-                Some((user_path, REG_EXPAND_SZ)),
-            )?;
-            install_at(&binary)?;
-            install_at(&binary)?;
-            let expected = format!("{original};{}", directory(&binary)?);
-            assert_eq!(
-                read_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path")?,
-                Some((expected, REG_EXPAND_SZ))
-            );
-            assert!(read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?.is_none());
-            assert_eq!(
-                read_value(HKEY_CURRENT_USER, "Environment", "Path")?,
-                Some((user_path.to_owned(), REG_EXPAND_SZ))
-            );
-            save_autostart(
-                &binary,
-                WatchOptions {
-                    timeout: std::time::Duration::from_secs(77),
-                    mode: crate::Mode::Random,
-                },
-            )?;
-            let (command, kind) = read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?.unwrap();
-            assert_eq!(
-                command,
-                format!(
-                    "\"{}\" --timeout 77 --mode random",
-                    helper(&binary).display()
-                )
-            );
-            assert_eq!(kind, REG_SZ);
-            assert!(read_value(HKEY_LOCAL_MACHINE, RUN, "ClipWipe")?.is_none());
-            disable(&binary)?;
-            assert!(read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?.is_none());
-            change_value(
-                HKEY_CURRENT_USER,
-                RUN,
-                "ClipWipe",
-                Some(("another application", REG_SZ)),
-            )?;
-            assert!(disable(&binary).is_err());
-            change_value(HKEY_CURRENT_USER, RUN, "ClipWipe", None)?;
-            save_autostart(&binary, WatchOptions::default())?;
-            let user_startup = read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?;
-            // Remove the isolated files directly if a real watcher is already active.
-            // Its named mutex belongs to the interactive session, outside the hive.
-            if crate::windows::watcher_running()? {
-                remove_install(&binary, true)?;
-                remove_if_present(&record(&binary))?;
-                finish_uninstall(&binary)?;
-            } else {
-                uninstall_at(&binary)?;
-            }
-            assert_eq!(
-                read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?,
-                user_startup
-            );
-            disable(&binary)?;
-            assert!(read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?.is_none());
-            assert_eq!(
-                read_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path")?,
-                Some((original.to_owned(), REG_EXPAND_SZ))
-            );
-            assert!(!binary.exists());
-            for previous in [
-                None,
-                Some(("", REG_SZ)),
-                Some((directory(&binary)?, REG_SZ)),
-            ] {
-                change_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path", previous)?;
-                update_path(&binary, true)?;
-                update_path(&binary, false)?;
-                assert_eq!(
-                    read_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path")?,
-                    previous.map(|(s, kind)| (s.to_owned(), kind))
-                );
-            }
-            assert!(!path_record(&binary).exists());
-            status(unsafe { RegOverridePredefKey(HKEY_CURRENT_USER, ptr::null_mut()) })?;
-            status(unsafe { RegOverridePredefKey(HKEY_LOCAL_MACHINE, ptr::null_mut()) })?;
-            Ok(())
-        }
-        #[test]
-        fn removing_a_path_entry_preserves_other_entries_and_empty_segments() {
-            let dir = r"C:\User\ClipWipe";
-            assert_eq!(
-                without_path_entry(r"test;;C:\USER\CLIPWIPE\;%OLD%", dir).as_deref(),
-                Some("test;;%OLD%")
-            );
-            assert!(without_path_entry(r"C:\User\ClipWipe-extra", dir).is_none());
-        }
-    }
-}
+#[path = "install/windows.rs"]
+mod platform;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unauthenticated_probes_do_not_enter_the_setup_protocol() -> Result<()> {
+        for request in ["", "AUTH wrong\n", "unfinished", "AUTH valid\n"] {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            listener.set_nonblocking(true)?;
+            let address = listener.local_addr()?;
+            let client = std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(address).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream.write_all(request.as_bytes()).unwrap();
+                stream.shutdown(std::net::Shutdown::Write).unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).unwrap();
+                response
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            let channel = authenticated_channel(stream, "valid")?;
+            let accepted = channel.is_some();
+            drop(channel);
+            let response = client.join().unwrap();
+            assert_eq!(accepted, request == "AUTH valid\n");
+            assert_eq!(response, if accepted { "ACCEPT\n" } else { "" });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_disabled_and_uninstalled_generations_cannot_start() -> Result<()> {
+        let root = temporary_path(&env::temp_dir())?;
+        fs::create_dir(&root)?;
+        let binary = root.join("clipwipe");
+        install_file(&binary, b"fixture executable")?;
+        let mut state = State {
+            generation: 1,
+            enabled: true,
+            options: WatchOptions::default(),
+            instances: Vec::new(),
+        };
+        save_state(&binary, &state)?;
+        assert!(check_generation_at(&binary, 1).is_ok());
+        state.generation = 2;
+        save_state(&binary, &state)?;
+        assert!(check_generation_at(&binary, 1).is_err());
+        assert!(check_generation_at(&binary, 2).is_ok());
+        state.enabled = false;
+        save_state(&binary, &state)?;
+        assert!(check_generation_at(&binary, 2).is_err());
+        remove_if_present(&platform::state_path(&binary))?;
+        assert!(check_generation_at(&binary, 2).is_err());
+        remove_if_present(&record(&binary))?;
+        remove_if_present(&binary)?;
+        fs::remove_dir(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_state_is_not_adopted_as_a_valid_installation() {
+        let state = State {
+            generation: 1,
+            enabled: true,
+            options: WatchOptions::default(),
+            instances: Vec::new(),
+        };
+        let encoded = state.encode();
+        assert!(State::decode(&encoded).is_ok());
+        assert!(State::decode(encoded.trim_end()).is_err());
+        assert!(State::decode(&encoded.replace("\n30\n", "\n0\n")).is_err());
+        assert!(State::decode(&encoded.replace("\nenabled\n", "\nunknown\n")).is_err());
+        assert!(State::decode(&encoded.replace("\nclear\n", "\nunknown\n")).is_err());
+    }
+
     #[test]
     fn installation_checks_ownership_and_recovers_from_interrupted_publish() -> Result<()> {
         let folder = temporary_path(&env::temp_dir())?;
