@@ -26,6 +26,8 @@ Linux 在图形桌面的终端进入解压目录运行，程序会请求 sudo �
 
 Windows 安装到 `%ProgramFiles%\ClipWipe` 并更新系统 `PATH`。装完后从开始菜单重新打开终端。Linux 安装到 `/usr/local/bin/clipwipe`。
 
+Windows 的即时监听使用当前桌面 shell 的用户身份；桌面本身以管理员身份运行时也可使用。程序不会修改系统服务或 UAC 设置。只有当前桌面监听确认就绪后才报告安装完成。
+
 更新会立即替换当前桌面的监听。其他已登录桌面继续现有监听，下次登录使用新版；被其占用的旧程序由安装记录跟踪，在后续维护时清理。
 
 系统安装、自启设置和当前桌面的激活分别检查。没有图形会话、桌面不支持剪贴板协议或清空失败时会明确报错；系统安装和已保存的登录自启设置仍可能保留。修复桌面环境后重新安装或启用即可。
@@ -81,17 +83,17 @@ clipwipe uninstall
 
 | 系统 | 发布包 |
 | --- | --- |
-| Windows x64 | `ClipWipe-0.1.4-windows-x64.zip` |
-| Linux x64（glibc 2.34 或以上） | `ClipWipe-0.1.4-linux-x64.tar.gz` |
+| Windows x64 | `ClipWipe-0.1.5-windows-x64.zip` |
+| Linux x64（glibc 2.34 或以上） | `ClipWipe-0.1.5-linux-x64.tar.gz` |
 
-发布包位于 `dist/`，包含程序、说明和更新记录。Windows ZIP 内部目录为 `ClipWipe-0.1.4-win-x64`。Linux 包保留执行权限；单独复制二进制时可运行 `chmod +x clipwipe`。`SHA256SUMS.txt` 提供程序和压缩包的 SHA-256。
+发布包位于 `dist/`，包含程序、说明和更新记录。Windows ZIP 内部目录为 `ClipWipe-0.1.5-win-x64`。Linux 包保留执行权限；单独复制二进制时可运行 `chmod +x clipwipe`。`SHA256SUMS.txt` 提供程序和压缩包的 SHA-256。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\ClipWipe-0.1.4-windows-x64.zip
+Get-FileHash -Algorithm SHA256 .\ClipWipe-0.1.5-windows-x64.zip
 ```
 
 ```sh
-sha256sum ClipWipe-0.1.4-linux-x64.tar.gz
+sha256sum ClipWipe-0.1.5-linux-x64.tar.gz
 ```
 
 安装 Rust 和目标系统的链接工具链，运行 `cargo build --release --locked`。本机构建位于 `target/release/`，测试使用 `cargo test --locked`。

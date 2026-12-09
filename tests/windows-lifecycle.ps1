@@ -177,6 +177,11 @@ public static class ClipWipeLifecycleProbe {
         public void Start() { Check(ResumeThread(handle) != uint.MaxValue, "ResumeThread"); }
         public void Dispose() { CloseHandle(handle); }
     }
+    static string ReadLog(string path) {
+        using (var file = new System.IO.FileStream(path, System.IO.FileMode.Open,
+            System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete))
+        using (var reader = new System.IO.StreamReader(file)) return reader.ReadToEnd();
+    }
     static void ExitCode(string exe, string args, int expect) {
         using (var process = Launch(exe, args, false)) {
             var timer = Stopwatch.StartNew();
@@ -189,7 +194,7 @@ public static class ClipWipeLifecycleProbe {
             }
             if (process.ExitCode != expect) {
                 string directory = Environment.GetEnvironmentVariable("CLIPWIPE_LIFECYCLE_FIXTURE");
-                throw new Exception(args + " returned " + process.ExitCode + "\n" + System.IO.File.ReadAllText(System.IO.Path.Combine(directory, "children.log")));
+                throw new Exception(args + " returned " + process.ExitCode + "\n" + ReadLog(System.IO.Path.Combine(directory, "children.log")));
             }
         }
     }

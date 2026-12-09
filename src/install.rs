@@ -384,6 +384,10 @@ fn execute(action: Action) -> Result<()> {
             Action::Disable => "已关闭系统登录自启，并停止所有安装实例。",
         }
     );
+    #[cfg(windows)]
+    if matches!(action, Action::Install) {
+        println!("安装已生效。如需在新终端中直接运行 clipwipe，请从开始菜单重新打开终端。");
+    }
     Ok(())
 }
 
@@ -455,7 +459,15 @@ fn operate_at(
                 options,
                 matches!(action, Action::Install),
                 state.generation,
-            );
+            )
+            .map_err(|error| {
+                let saved = if matches!(action, Action::Install) {
+                    "程序文件和系统登录自启已保存"
+                } else {
+                    "系统登录自启已保存"
+                };
+                format!("{saved}，但当前桌面未完全生效：{error}")
+            });
             state.instances = runtime::snapshot(path, &state.instances, &excluded)?;
             save_state(path, &state)?;
             cleanup_retired(path)?;
@@ -815,7 +827,26 @@ mod tests {
             });
             ready.recv_timeout(Duration::from_secs(5))?;
             let server_result = (|| -> Result<()> {
-                let mut channel = authenticated_channel(listener.accept()?.0, "delayed-helper")?
+                // A completed client connect can precede Winsock making the
+                // connection visible to a nonblocking accept. Match the real
+                // setup loop instead of treating that readiness race as failure.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => {
+                            return Err(format!("parent accepting helper: {error}").into());
+                        }
+                    }
+                };
+                let mut channel = authenticated_channel(stream, "delayed-helper")
+                    .map_err(|error| format!("parent authenticating helper: {error}"))?
                     .ok_or("valid delayed helper was rejected")?;
                 channel
                     .get_mut()

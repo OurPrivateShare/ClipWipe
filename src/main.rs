@@ -199,11 +199,12 @@ fn show_launch_error(gui: bool, message: &str) {
     if gui {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
         let text: Vec<_> = message.encode_utf16().chain([0]).collect();
+        let title: Vec<_> = version().encode_utf16().chain([0]).collect();
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
                 text.as_ptr(),
-                windows_sys::w!("ClipWipe"),
+                title.as_ptr(),
                 MB_OK | MB_ICONERROR,
             );
         }

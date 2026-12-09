@@ -16,8 +16,7 @@ use windows_sys::Win32::{
         WAIT_OBJECT_0,
     },
     Security::{
-        EqualSid, GetTokenInformation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-        TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenLinkedToken, TokenUser,
+        GetTokenInformation, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     },
     Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
     System::{
@@ -26,12 +25,18 @@ use windows_sys::Win32::{
         LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
         Registry::*,
         RemoteDesktop::ProcessIdToSessionId,
+        StationsAndDesktops::{
+            GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+        },
         SystemInformation::GetSystemDirectoryW,
         Threading::{
-            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW,
-            GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, INFINITE,
-            LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+            GetCurrentProcessId, GetCurrentThreadId, GetExitCodeProcess, GetProcessId, INFINITE,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+            OpenProcessToken, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_CREATE_PROCESS,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOEXW,
+            UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
     UI::{
@@ -56,6 +61,10 @@ type Value = (String, REG_VALUE_TYPE);
 #[cfg(test)]
 #[path = "windows_system_tests.rs"]
 mod system_tests;
+
+#[cfg(test)]
+#[path = "windows_activation_tests.rs"]
+mod activation_tests;
 
 pub(super) fn is_admin() -> Result<bool> {
     let mut handle = ptr::null_mut();
@@ -191,107 +200,227 @@ fn process_token(process: HANDLE, access: u32) -> Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
-fn token_user(token: HANDLE) -> Result<Vec<u8>> {
-    let mut size = 0;
-    unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut size) };
-    if size == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let mut data = vec![0; size as usize];
-    if unsafe { GetTokenInformation(token, TokenUser, data.as_mut_ptr().cast(), size, &mut size) }
-        == 0
+fn same_activation_session(pid: u32) -> Result<()> {
+    let mut parent_session = 0;
+    let mut current_session = 0;
+    if pid == 0
+        || unsafe { ProcessIdToSessionId(pid, &mut parent_session) } == 0
+        || unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut current_session) } == 0
     {
         return Err(io::Error::last_os_error().into());
     }
-    Ok(data)
+    if parent_session != current_session {
+        return Err("桌面启动进程不属于当前用户会话。".into());
+    }
+    Ok(())
 }
 
-fn interactive_token() -> Result<OwnedHandle> {
-    let shell = unsafe { GetShellWindow() };
-    if shell.is_null() {
-        return Err("当前会话没有可确认的普通用户桌面。".into());
+fn open_activation_parent(pid: u32) -> Result<OwnedHandle> {
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_CREATE_PROCESS | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if process.is_null() {
+        return Err(format!("无法访问当前桌面的启动进程：{}", io::Error::last_os_error()).into());
     }
-    let mut shell_pid = 0;
-    unsafe { GetWindowThreadProcessId(shell, &mut shell_pid) };
-    let mut shell_session = 0;
-    let mut current_session = 0;
-    if shell_pid == 0
-        || unsafe { ProcessIdToSessionId(shell_pid, &mut shell_session) } == 0
-        || unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut current_session) } == 0
-        || shell_session != current_session
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    same_activation_session(pid)?;
+    Ok(process)
+}
+
+fn user_object_name(object: HANDLE, description: &str) -> Result<Vec<u16>> {
+    if object.is_null() {
+        return Err(format!("无法获取当前{description}：{}", io::Error::last_os_error()).into());
+    }
+    let mut bytes = 0;
+    unsafe { GetUserObjectInformationW(object, UOI_NAME, ptr::null_mut(), 0, &mut bytes) };
+    if bytes == 0 {
+        return Err(format!(
+            "无法读取当前{description}名称：{}",
+            io::Error::last_os_error()
+        )
+        .into());
+    }
+    let mut name = vec![0u16; (bytes as usize).div_ceil(size_of::<u16>())];
+    if unsafe {
+        GetUserObjectInformationW(
+            object,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        )
+    } == 0
     {
-        return Err("无法确认当前桌面的用户会话。".into());
+        return Err(format!(
+            "无法读取当前{description}名称：{}",
+            io::Error::last_os_error()
+        )
+        .into());
     }
-    let shell_process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid) };
-    if shell_process.is_null() {
+    name.truncate((bytes as usize).div_ceil(size_of::<u16>()));
+    if name.len() < 2 || name.last() != Some(&0) || name[..name.len() - 1].contains(&0) {
+        return Err(format!("当前{description}名称无效").into());
+    }
+    Ok(name)
+}
+
+fn current_desktop_name() -> Result<Vec<u16>> {
+    let station = user_object_name(unsafe { GetProcessWindowStation() }, "窗口站")?;
+    let desktop = user_object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) }, "桌面")?;
+    let mut name = station[..station.len() - 1].to_vec();
+    name.push(u16::from(b'\\'));
+    name.extend_from_slice(&desktop);
+    Ok(name)
+}
+
+struct ProcessAttributes {
+    // The Win32 attribute list is opaque; machine-word storage guarantees its
+    // required alignment and remains fixed until DeleteProcThreadAttributeList.
+    storage: Vec<usize>,
+}
+
+impl ProcessAttributes {
+    fn new() -> Result<Self> {
+        let mut bytes = 0;
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut bytes) };
+        if bytes == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        if unsafe {
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 1, 0, &mut bytes)
+        } == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Self { storage })
+    }
+
+    fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for ProcessAttributes {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
+    }
+}
+
+struct UserEnvironment(*mut c_void);
+
+impl UserEnvironment {
+    fn new(token: HANDLE) -> Result<Self> {
+        let mut environment = ptr::null_mut();
+        if unsafe { CreateEnvironmentBlock(&mut environment, token, 0) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Self(environment))
+    }
+}
+
+impl Drop for UserEnvironment {
+    fn drop(&mut self) {
+        unsafe { DestroyEnvironmentBlock(self.0) };
+    }
+}
+
+fn launch_with_parent(
+    path: &Path,
+    arguments: &[OsString],
+    parent: &OwnedHandle,
+    desktop: &[u16],
+) -> Result<OwnedHandle> {
+    if !path.is_absolute() {
+        return Err("桌面启动程序需要绝对路径。".into());
+    }
+    if desktop.len() < 2 || desktop.last() != Some(&0) || desktop[..desktop.len() - 1].contains(&0)
+    {
+        return Err("桌面启动路径无效。".into());
+    }
+    let parent_pid = unsafe { GetProcessId(parent.as_raw_handle()) };
+    if parent_pid == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let shell_process = unsafe { OwnedHandle::from_raw_handle(shell_process) };
-    let shell_token = process_token(
-        shell_process.as_raw_handle(),
-        TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
-    )?;
-    let own_token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
-    let shell_user = token_user(shell_token.as_raw_handle())?;
-    let own_user = token_user(own_token.as_raw_handle())?;
-    let shell_identity = unsafe { ptr::read_unaligned(shell_user.as_ptr().cast::<TOKEN_USER>()) };
-    let own_identity = unsafe { ptr::read_unaligned(own_user.as_ptr().cast::<TOKEN_USER>()) };
-    let same_user = unsafe { EqualSid(shell_identity.User.Sid, own_identity.User.Sid) } != 0;
-    if same_user {
-        let mut linked = TOKEN_LINKED_TOKEN::default();
-        let mut written = 0;
-        if unsafe {
-            GetTokenInformation(
-                own_token.as_raw_handle(),
-                TokenLinkedToken,
-                (&mut linked as *mut TOKEN_LINKED_TOKEN).cast(),
-                size_of::<TOKEN_LINKED_TOKEN>() as u32,
-                &mut written,
-            )
-        } != 0
-            && !linked.LinkedToken.is_null()
-        {
-            let linked = unsafe { OwnedHandle::from_raw_handle(linked.LinkedToken) };
-            let mut elevation = TOKEN_ELEVATION::default();
-            if unsafe {
-                GetTokenInformation(
-                    linked.as_raw_handle(),
-                    TokenElevation,
-                    (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-                    size_of::<TOKEN_ELEVATION>() as u32,
-                    &mut written,
-                )
-            } != 0
-                && elevation.TokenIsElevated == 0
-            {
-                return Ok(linked);
-            }
-        }
-    }
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut written = 0;
+    same_activation_session(parent_pid)?;
+    let token = process_token(parent.as_raw_handle(), TOKEN_QUERY | TOKEN_DUPLICATE)?;
+    let environment = UserEnvironment::new(token.as_raw_handle())?;
+    let application: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let directory: Vec<_> = path
+        .parent()
+        .ok_or("桌面启动程序缺少安装目录")?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut command_arguments = Vec::with_capacity(arguments.len() + 1);
+    command_arguments.push(path.as_os_str().to_owned());
+    command_arguments.extend_from_slice(arguments);
+    let mut command = command_line(&command_arguments);
+    // UpdateProcThreadAttribute retains this value's address until the list is
+    // destroyed. Declare it before the attribute list so it outlives the list.
+    let parent_handle = parent.as_raw_handle();
+    let mut attributes = ProcessAttributes::new()?;
     if unsafe {
-        GetTokenInformation(
-            shell_token.as_raw_handle(),
-            TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut written,
+        UpdateProcThreadAttribute(
+            attributes.as_ptr(),
+            0,
+            PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
+            (&parent_handle as *const HANDLE).cast(),
+            size_of::<HANDLE>(),
+            ptr::null_mut(),
+            ptr::null(),
         )
     } == 0
     {
         return Err(io::Error::last_os_error().into());
     }
-    if elevation.TokenIsElevated != 0 {
-        return Err("桌面 shell 仍使用提升权限，无法安全启动普通用户监听。".into());
+    let mut desktop = desktop.to_vec();
+    let startup = STARTUPINFOEXW {
+        StartupInfo: windows_sys::Win32::System::Threading::STARTUPINFOW {
+            cb: size_of::<STARTUPINFOEXW>() as u32,
+            lpDesktop: desktop.as_mut_ptr(),
+            ..Default::default()
+        },
+        lpAttributeList: attributes.as_ptr(),
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // The verified desktop process supplies the token. This neither depends on
+    // Secondary Logon nor invents a filtered token when UAC is disabled.
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            environment.0,
+            directory.as_ptr(),
+            &startup.StartupInfo,
+            &mut process,
+        )
+    };
+    if created == 0 {
+        return Err(format!("无法在当前用户桌面启动监听：{}", io::Error::last_os_error()).into());
     }
-    Ok(shell_token)
+    let process_handle = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
+    drop(unsafe { OwnedHandle::from_raw_handle(process.hThread) });
+    Ok(process_handle)
 }
 
-pub(super) fn activate_desktop(path: &Path, options: WatchOptions, clear: bool) -> Result<()> {
-    let token = interactive_token()?;
-    let application: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut arguments = vec![path.as_os_str().to_owned(), "__activate".into()];
+fn activate_with_parent(
+    path: &Path,
+    options: WatchOptions,
+    clear: bool,
+    parent: &OwnedHandle,
+    desktop: &[u16],
+) -> Result<()> {
+    let mut arguments = vec![OsString::from("__activate")];
     if clear {
         arguments.push("--clear-first".into());
     }
@@ -301,39 +430,29 @@ pub(super) fn activate_desktop(path: &Path, options: WatchOptions, clear: bool) 
         "--mode".into(),
         options.mode.as_str().into(),
     ]);
-    let mut command = command_line(&arguments);
-    let mut environment = ptr::null_mut();
-    if unsafe { CreateEnvironmentBlock(&mut environment, token.as_raw_handle(), 0) } == 0 {
-        return Err(io::Error::last_os_error().into());
+    let process = launch_with_parent(path, &arguments, parent, desktop)?;
+    wait_process(process.as_raw_handle())
+}
+
+pub(super) fn activate_desktop(path: &Path, options: WatchOptions, clear: bool) -> Result<()> {
+    let shell = unsafe { GetShellWindow() };
+    if shell.is_null() {
+        return Err("当前会话没有可确认的用户桌面。".into());
     }
-    let mut startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
-    let mut desktop = wide("winsta0\\default");
-    startup.lpDesktop = desktop.as_mut_ptr();
-    let mut process = PROCESS_INFORMATION::default();
-    let created = unsafe {
-        CreateProcessWithTokenW(
-            token.as_raw_handle(),
-            LOGON_WITH_PROFILE,
-            application.as_ptr(),
-            command.as_mut_ptr(),
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-            environment,
-            ptr::null(),
-            &startup,
-            &mut process,
-        )
-    };
-    let error = io::Error::last_os_error();
-    unsafe { DestroyEnvironmentBlock(environment) };
-    if created == 0 {
-        return Err(format!("无法在当前用户桌面启动监听：{error}").into());
+    let mut pid = 0;
+    if unsafe { GetWindowThreadProcessId(shell, &mut pid) } == 0 || pid == 0 {
+        return Err("无法确定当前桌面的启动进程。".into());
     }
-    let process_handle = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
-    drop(unsafe { OwnedHandle::from_raw_handle(process.hThread) });
-    wait_process(process_handle.as_raw_handle())
+    let parent = open_activation_parent(pid)?;
+    let desktop = current_desktop_name()?;
+    let mut confirmed_pid = 0;
+    if unsafe { GetShellWindow() } != shell
+        || unsafe { GetWindowThreadProcessId(shell, &mut confirmed_pid) } == 0
+        || confirmed_pid != pid
+    {
+        return Err("桌面启动进程已经改变，请重试。".into());
+    }
+    activate_with_parent(path, options, clear, &parent, &desktop)
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -723,7 +842,6 @@ pub(super) fn prepare_install(path: &Path, bytes: &[u8]) -> Result<()> {
 pub(super) fn finish_install(path: &Path) -> Result<()> {
     install_file(&helper(path), LAUNCHER)?;
     update_path(path, true)?;
-    println!("请从开始菜单重新打开终端，然后运行 clipwipe --version。");
     Ok(())
 }
 pub(super) fn prepare_uninstall(path: &Path, _: bool) -> Result<()> {
@@ -978,6 +1096,16 @@ mod tests {
             )?;
         }
         let caller = std::process::id();
+        let activation_parent = open_activation_parent(caller)?;
+        let desktop = current_desktop_name()?;
+        let desktop_text = String::from_utf16_lossy(desktop.strip_suffix(&[0]).unwrap_or(&desktop));
+        assert!(
+            !desktop_text
+                .split('\\')
+                .next()
+                .is_some_and(|station| station.eq_ignore_ascii_case("WinSta0")),
+            "activation must remain inside the private window station"
+        );
         match action.as_str() {
             "install" | "repeat" => {
                 let release = fs::read(&source)?;
@@ -985,11 +1113,11 @@ mod tests {
                     &binary,
                     Action::Install,
                     caller,
-                    |path, options, clear, generation| {
+                    |path, options, clear, _| {
                         // operate_at's normal source is current_exe, which is this
                         // test harness. Restore the production image before launch.
                         install_file(path, &release)?;
-                        activate_at(path, options, clear, generation)
+                        activate_with_parent(path, options, clear, &activation_parent, &desktop)
                     },
                 )?;
                 assert!(owned_run(&binary)?);
@@ -1002,7 +1130,14 @@ mod tests {
                     timeout: Duration::from_secs(1),
                     mode: crate::Mode::Clear,
                 };
-                operate_at(&binary, Action::Enable(options), caller, activate_at)?;
+                operate_at(
+                    &binary,
+                    Action::Enable(options),
+                    caller,
+                    |path, options, clear, _| {
+                        activate_with_parent(path, options, clear, &activation_parent, &desktop)
+                    },
+                )?;
                 assert_eq!(enabled_state(&binary)?.options, options);
                 let (command, _) = read_value(HKEY_LOCAL_MACHINE, RUN, "ClipWipe")?
                     .ok_or("missing global Run entry")?;

@@ -118,6 +118,25 @@ fn system_setup_does_not_access_personal_startup_or_offline_profiles() -> Result
         Some((other_command, REG_SZ)),
     )?;
 
+    // A desktop launch failure must preserve the completed system installation
+    // and identify the failed phase; retrying the same install remains safe.
+    let failure = operate_at(
+        &binary,
+        Action::Install,
+        std::process::id(),
+        |_, _, _, _| Err(io::Error::from_raw_os_error(1058).into()),
+    )
+    .expect_err("the simulated activation must fail");
+    let failure = failure.to_string();
+    assert!(failure.contains("程序文件和系统登录自启已保存"));
+    assert!(failure.contains("当前桌面未完全生效"));
+    assert!(failure.contains("1058"));
+    assert!(binary.is_file());
+    assert!(read_value(HKEY_LOCAL_MACHINE, RUN, "ClipWipe")?.is_some());
+    assert!(enabled_state(&binary)?.enabled);
+    assert_eq!(fs::read(&bad_hive)?, bad_bytes);
+    assert_eq!(fs::read(&valid_hive_path)?, valid_bytes);
+
     for (action, current_user_value, enabled) in [
         (Action::Install, "personal application --keep", true),
         (
