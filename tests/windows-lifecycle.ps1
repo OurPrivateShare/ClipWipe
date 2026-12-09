@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string] $ClipWipeExe,
-    [Parameter(Mandatory)][string] $TestExe
+    [Parameter(Mandatory)][string] $TestExe,
+    [switch] $BadOfflineProfile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,6 +11,7 @@ $clipFixtureParent = Join-Path (Split-Path -Parent $PSScriptRoot) 'target'
 $clipFixture = Join-Path $clipFixtureParent ('lifecycle-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $clipFixture
 $clipTarget = Join-Path $clipFixture 'clipwipe.exe'
+$clipPreviousBadProfile = [Environment]::GetEnvironmentVariable('CLIPWIPE_LIFECYCLE_BAD_PROFILE', 'Process')
 
 $clipHarness = @'
 using System;
@@ -334,12 +336,15 @@ public static class ClipWipeLifecycleProbe {
 '@
 
 try {
+    [Environment]::SetEnvironmentVariable('CLIPWIPE_LIFECYCLE_BAD_PROFILE', $(if ($BadOfflineProfile) { '1' } else { $null }), 'Process')
     Copy-Item -LiteralPath $clipRelease -Destination (Join-Path $clipFixture 'release-source.exe')
     $env:CLIPWIPE_LIFECYCLE_FIXTURE = $clipFixture
     $env:CLIPWIPE_HIVE_TEST = $clipFixture
     Add-Type -TypeDefinition $clipHarness
     [ClipWipeLifecycleProbe]::Run($clipTarget, $clipTester)
+    if ($BadOfflineProfile) { Write-Output 'Personal startup and offline user configuration were not accessed or changed.' }
 } finally {
+    [Environment]::SetEnvironmentVariable('CLIPWIPE_LIFECYCLE_BAD_PROFILE', $clipPreviousBadProfile, 'Process')
     $clipResolved = (Resolve-Path -LiteralPath $clipFixture).Path
     if ((Split-Path -Parent $clipResolved) -ne (Resolve-Path -LiteralPath $clipFixtureParent).Path -or (Split-Path -Leaf $clipResolved) -notmatch '^lifecycle-[0-9a-f]{32}$') {
         throw 'Unrecognized lifecycle fixture directory'

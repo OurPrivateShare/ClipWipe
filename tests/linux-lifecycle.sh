@@ -21,6 +21,14 @@ group2=$(id -g cliptwo)
 installed=/usr/local/bin/clipwipe
 desktop=/etc/xdg/autostart/clipwipe.desktop
 state=/var/lib/clipwipe/lifecycle
+personal_template=$guest_root/personal-autostart.desktop
+printf '[Desktop Entry]\nName=Personal configuration\nExec=/bin/false\n' >"$personal_template"
+for name in clipone cliptwo; do
+    personal=/home/$name/.config/autostart
+    mkdir -p "$personal"
+    cp "$personal_template" "$personal/clipwipe.desktop"
+    chown "$(id -u "$name"):$(id -g "$name")" "/home/$name/.config" "$personal" "$personal/clipwipe.desktop"
+done
 chmod 755 ./clipwipe
 if [ -f ./clipwipe-linux-tests ]; then
     chmod 755 ./clipwipe-linux-tests
@@ -39,6 +47,12 @@ cleanup() {
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
+personal_configs_unchanged() {
+    for name in clipone cliptwo; do
+        cmp -s "$personal_template" "/home/$name/.config/autostart/clipwipe.desktop" ||
+            fail "personal configuration changed for $name"
+    done
+}
 alive() { [ -r "/proc/$1/stat" ] && ! grep -Eq '\) Z ' "/proc/$1/stat"; }
 wait_socket() {
     attempts=0
@@ -86,18 +100,16 @@ Xvfb :78 -screen 0 800x600x24 -nolisten tcp -ac >xvfb-two.log 2>&1 &
 server2=$!
 wait_socket /tmp/.X11-unix/X77
 wait_socket /tmp/.X11-unix/X78
-# An old inode must remain tracked when another desktop keeps its prior watcher.
-if [ -f ./clipwipe-linux-baseline ]; then
-    chmod 755 ./clipwipe-linux-baseline
-    LD_LIBRARY_PATH="$guest_root/lib" ./clipwipe-linux-baseline install
-    su -s /bin/sh clipone -c "DISPLAY=:77 LD_LIBRARY_PATH='$guest_root/lib' '$installed' watch --timeout 3600" >old-one.log 2>&1 &
-    old1=$(wait_watcher "$user1" DISPLAY=:77)
-    su -s /bin/sh cliptwo -c "DISPLAY=:78 LD_LIBRARY_PATH='$guest_root/lib' '$installed' watch --timeout 3600" >old-two.log 2>&1 &
-    old2=$(wait_watcher "$user2" DISPLAY=:78)
-else
-    old1=
-    old2=
+# Install this build without a desktop, then start current instances for both users.
+if env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SUDO_UID -u SUDO_GID -u PKEXEC_UID LD_LIBRARY_PATH="$guest_root/lib" ./clipwipe install >initial-headless.log 2>&1; then
+    fail 'headless installation falsely reported complete success'
 fi
+[ -f "$installed" ] && [ -f "$state" ] && [ -f "$desktop" ] || fail 'initial system installation missing'
+personal_configs_unchanged
+su -s /bin/sh clipone -c "DISPLAY=:77 LD_LIBRARY_PATH='$guest_root/lib' '$installed' watch --timeout 3600" >existing-one.log 2>&1 &
+before1=$(wait_watcher "$user1" DISPLAY=:77)
+su -s /bin/sh cliptwo -c "DISPLAY=:78 LD_LIBRARY_PATH='$guest_root/lib' '$installed' watch --timeout 3600" >existing-two.log 2>&1 &
+before2=$(wait_watcher "$user2" DISPLAY=:78)
 copy_x :77 'pending before install'
 copy_x :78 'other desktop keeps data'
 x_setup
@@ -107,13 +119,12 @@ empty_x :77
 grep -Fq '__autostart-watch --timeout 30 --mode clear' "$desktop"
 [ -f "$state" ] || fail 'missing lifecycle state'
 new1=$(wait_watcher "$user1" DISPLAY=:77)
-if [ -n "$old1" ]; then
-    [ "$new1" != "$old1" ] || fail 'current desktop did not replace old watcher'
-    alive "$old1" && fail 'old current watcher survived'
-    alive "$old2" || fail 'other desktop old watcher stopped'
-    [ "$(readlink "/proc/$old2/exe")" = "$installed (deleted)" ] || fail 'old inode was not retained'
-fi
+[ "$new1" != "$before1" ] || fail 'current desktop did not refresh its watcher'
+alive "$before1" && fail 'previous current watcher survived'
+alive "$before2" || fail 'other desktop current watcher stopped'
+[ "$(watcher_pid "$user2" DISPLAY=:78)" = "$before2" ] || fail 'other desktop current watcher was replaced'
 [ "$(paste_x :78)" = 'other desktop keeps data' ] || fail 'other clipboard was modified'
+personal_configs_unchanged
 x_setup autostart enable --timeout 1
 fast1=$(wait_watcher "$user1" DISPLAY=:77)
 [ "$fast1" != "$new1" ] || fail 'enable kept old parameters'
@@ -127,8 +138,9 @@ unrelated=$!
 LD_LIBRARY_PATH="$guest_root/lib" ./clipwipe autostart disable
 [ ! -e "$desktop" ] || fail 'disable kept global startup'
 alive "$fast1" && fail 'disable kept current watcher'
-if [ -n "$old2" ]; then alive "$old2" && fail 'disable missed historical inode'; fi
+alive "$before2" && fail 'disable missed the other user watcher'
 alive "$unrelated" || fail 'unrelated same-name process was stopped'
+personal_configs_unchanged
 copy_x :77 'keep after disable'
 sleep 1.5
 [ "$(paste_x :77)" = 'keep after disable' ] || fail 'disabled watcher still cleared'
@@ -138,7 +150,8 @@ fi
 LD_LIBRARY_PATH="$guest_root/lib" ./clipwipe uninstall
 [ ! -e "$installed" ] && [ ! -e "$state" ] && [ ! -e "$desktop" ] || fail 'uninstall left system resources'
 alive "$unrelated" || fail 'uninstall stopped unrelated process'
-echo 'X11 install/replace, cross-user old inode, immediate options, disable and uninstall passed'
+personal_configs_unchanged
+echo 'X11 current-instance refresh, cross-user isolation, immediate options, disable and uninstall passed'
 if env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SUDO_UID -u SUDO_GID -u PKEXEC_UID LD_LIBRARY_PATH="$guest_root/lib" ./clipwipe install >headless.log 2>&1; then
     fail 'headless installation falsely reported complete success'
 fi
@@ -193,5 +206,6 @@ sleep 1.5
 LD_LIBRARY_PATH="$guest_root/lib" ./clipwipe uninstall
 [ ! -e "$installed" ] && [ ! -e "$desktop" ] || fail 'Wayland uninstall left files'
 alive "$unrelated" || fail 'Wayland operations stopped unrelated process'
+personal_configs_unchanged
 echo 'Wayland sudo identity, install clear, countdown, disable and uninstall passed'
 echo 'All Linux lifecycle checks passed'

@@ -12,8 +12,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, FreeLibrary,
-        HANDLE, HMODULE, WAIT_OBJECT_0,
+        ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, FreeLibrary, HANDLE, HMODULE,
+        WAIT_OBJECT_0,
     },
     Security::{
         EqualSid, GetTokenInformation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
@@ -52,6 +52,10 @@ const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clipwipe-start
 const PATH_CREATED: &str = "ClipWipe created system PATH v1";
 const PATH_EXTENDED: &str = "ClipWipe extended system PATH v1";
 type Value = (String, REG_VALUE_TYPE);
+
+#[cfg(test)]
+#[path = "windows_system_tests.rs"]
+mod system_tests;
 
 pub(super) fn is_admin() -> Result<bool> {
     let mut handle = ptr::null_mut();
@@ -563,8 +567,8 @@ fn directory(binary: &Path) -> Result<&str> {
     Ok(dir)
 }
 
-fn owned_run_at(root: HKEY, binary: &Path) -> Result<bool> {
-    let Some((existing, kind)) = read_value(root, RUN, "ClipWipe")? else {
+fn owned_run(binary: &Path) -> Result<bool> {
+    let Some((existing, kind)) = read_value(HKEY_LOCAL_MACHINE, RUN, "ClipWipe")? else {
         return Ok(false);
     };
     let prefix = format!("\"{}\" --timeout ", helper(binary).display());
@@ -580,146 +584,6 @@ fn owned_run_at(root: HKEY, binary: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn owned_run(binary: &Path) -> Result<bool> {
-    owned_run_at(HKEY_LOCAL_MACHINE, binary)
-}
-
-fn subkeys(root: HKEY, subkey: &str) -> Result<Vec<String>> {
-    let mut key = ptr::null_mut();
-    let subkey = wide(subkey);
-    let opened =
-        unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_ENUMERATE_SUB_KEYS, &mut key) };
-    if opened == ERROR_FILE_NOT_FOUND {
-        return Ok(Vec::new());
-    }
-    status(opened)?;
-    let key = OpenKey(key);
-    let mut names = Vec::new();
-    loop {
-        let mut name = vec![0; 256];
-        let mut size = name.len() as u32;
-        let result = unsafe {
-            RegEnumKeyExW(
-                key.0,
-                names.len() as u32,
-                name.as_mut_ptr(),
-                &mut size,
-                ptr::null(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        if result == ERROR_NO_MORE_ITEMS {
-            break;
-        }
-        status(result)?;
-        names.push(String::from_utf16(&name[..size as usize])?);
-    }
-    Ok(names)
-}
-
-fn expanded_profile(value: &str) -> Result<PathBuf> {
-    let mut result = String::new();
-    let mut remaining = value;
-    while let Some(start) = remaining.find('%') {
-        result.push_str(&remaining[..start]);
-        let rest = &remaining[start + 1..];
-        let end = rest.find('%').ok_or("用户配置目录包含不完整环境变量")?;
-        let variable = &rest[..end];
-        result.push_str(
-            &env::var(variable).map_err(|_| format!("无法展开用户配置目录中的 %{variable}%"))?,
-        );
-        remaining = &rest[end + 1..];
-    }
-    result.push_str(remaining);
-    let path = PathBuf::from(result);
-    if !path.is_absolute() {
-        return Err("用户配置目录不是绝对路径".into());
-    }
-    Ok(path)
-}
-
-fn legacy_at(root: HKEY, binary: &Path, remove: bool) -> Result<()> {
-    if owned_run_at(root, binary)? && remove {
-        change_value(root, RUN, "ClipWipe", None)?;
-    }
-    Ok(())
-}
-
-fn legacy_autostart(binary: &Path, remove: bool) -> Result<()> {
-    // ProfileList lives under HKLM, so tests can redirect all inventory into a
-    // private hive instead of enumerating or modifying real user profiles.
-    const PROFILES: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
-    legacy_at(HKEY_CURRENT_USER, binary, remove)?;
-    for sid in subkeys(HKEY_LOCAL_MACHINE, PROFILES)? {
-        if !sid.starts_with("S-1-5-21-") && !sid.starts_with("S-1-12-1-") {
-            continue;
-        }
-        let mut loaded = ptr::null_mut();
-        let sid_wide = wide(&sid);
-        let result = unsafe {
-            RegOpenKeyExW(
-                HKEY_USERS,
-                sid_wide.as_ptr(),
-                0,
-                KEY_READ | if remove { KEY_WRITE } else { 0 },
-                &mut loaded,
-            )
-        };
-        if result == 0 {
-            let loaded = OpenKey(loaded);
-            legacy_at(loaded.0, binary, remove)
-                .map_err(|error| format!("无法清理用户 {sid} 的旧自启：{error}"))?;
-            continue;
-        }
-        if result != ERROR_FILE_NOT_FOUND {
-            status(result)?;
-        }
-        let Some((profile, _)) = read_value(
-            HKEY_LOCAL_MACHINE,
-            &format!("{PROFILES}\\{sid}"),
-            "ProfileImagePath",
-        )?
-        else {
-            continue;
-        };
-        let profile = expanded_profile(&profile)?;
-        if !inspect_directory(&profile)? {
-            continue;
-        }
-        let hive = profile.join("NTUSER.DAT");
-        if !regular_file(&hive)? {
-            continue;
-        }
-        let hive_path: Vec<_> = hive.as_os_str().encode_wide().chain([0]).collect();
-        let mut key = ptr::null_mut();
-        let result = unsafe {
-            RegLoadAppKeyW(
-                hive_path.as_ptr(),
-                &mut key,
-                KEY_READ | if remove { KEY_WRITE } else { 0 },
-                REG_PROCESS_APPKEY,
-                0,
-            )
-        };
-        if result != 0 {
-            return Err(format!(
-                "无法检查离线用户 {sid} 的旧自启：{}",
-                io::Error::from_raw_os_error(result as i32)
-            )
-            .into());
-        }
-        let key = OpenKey(key);
-        legacy_at(key.0, binary, remove)
-            .map_err(|error| format!("无法清理离线用户 {sid} 的旧自启：{error}"))?;
-        if remove {
-            status(unsafe { RegFlushKey(key.0) })?;
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn enable(binary: &Path, options: WatchOptions) -> Result<()> {
     check_installed(&helper(binary))?;
     owned_run(binary)?;
@@ -732,7 +596,6 @@ pub(super) fn enable(binary: &Path, options: WatchOptions) -> Result<()> {
     if command.encode_utf16().count() > 259 {
         return Err("启动命令超出 Windows Run 项的 260 字符限制".into());
     }
-    legacy_autostart(binary, true)?;
     change_value(
         HKEY_LOCAL_MACHINE,
         RUN,
@@ -744,7 +607,7 @@ pub(super) fn disable(binary: &Path) -> Result<()> {
     if owned_run(binary)? {
         change_value(HKEY_LOCAL_MACHINE, RUN, "ClipWipe", None)?;
     }
-    legacy_autostart(binary, true)
+    Ok(())
 }
 
 fn matching_path(entry: &str, directory: &str) -> bool {
@@ -855,7 +718,6 @@ pub(super) fn prepare_install(path: &Path, bytes: &[u8]) -> Result<()> {
     let current = read_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path")?;
     let _ = with_path_entry(current.as_ref().map_or("", |(value, _)| value), directory)?;
     owned_run(path)?;
-    legacy_autostart(path, false)?;
     Ok(())
 }
 pub(super) fn finish_install(path: &Path) -> Result<()> {
@@ -870,7 +732,6 @@ pub(super) fn prepare_uninstall(path: &Path, _: bool) -> Result<()> {
         read_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path")?;
     }
     owned_run(path)?;
-    legacy_autostart(path, false)?;
     Ok(())
 }
 
@@ -1071,18 +932,51 @@ mod tests {
         };
         let machine = open_hive("machine.dat")?;
         let user = open_hive("user.dat")?;
+        let users = open_hive("users.dat")?;
         status(unsafe { RegOverridePredefKey(HKEY_LOCAL_MACHINE, machine.0) })?;
         status(unsafe { RegOverridePredefKey(HKEY_CURRENT_USER, user.0) })?;
+        status(unsafe { RegOverridePredefKey(HKEY_USERS, users.0) })?;
         struct RestoreHives;
         impl Drop for RestoreHives {
             fn drop(&mut self) {
                 unsafe {
+                    RegOverridePredefKey(HKEY_USERS, ptr::null_mut());
                     RegOverridePredefKey(HKEY_CURRENT_USER, ptr::null_mut());
                     RegOverridePredefKey(HKEY_LOCAL_MACHINE, ptr::null_mut());
                 }
             }
         }
         let _restore = RestoreHives;
+        let bad_profile =
+            env::var("CLIPWIPE_LIFECYCLE_BAD_PROFILE").is_ok_and(|value| value == "1");
+        const BAD_SID: &str = "S-1-5-21-314159265-271828182-161803398-4294960003";
+        let bad_hive = root.join(r"bad-profile\NTUSER.DAT");
+        let mut bad_bytes = vec![0; 8192];
+        bad_bytes[..4].copy_from_slice(b"BAD!");
+        if bad_profile {
+            let profile = bad_hive.parent().expect("bad profile directory");
+            fs::create_dir_all(profile)?;
+            if regular_file(&bad_hive)? {
+                assert_eq!(fs::read(&bad_hive)?, bad_bytes);
+            } else {
+                fs::write(&bad_hive, &bad_bytes)?;
+            }
+            change_value(
+                HKEY_LOCAL_MACHINE,
+                &format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{BAD_SID}"),
+                "ProfileImagePath",
+                Some((profile.to_str().ok_or("test path is not Unicode")?, REG_SZ)),
+            )?;
+        }
+        let personal_command = "personal application --keep";
+        if bad_profile {
+            change_value(
+                HKEY_CURRENT_USER,
+                RUN,
+                "ClipWipe",
+                Some((personal_command, REG_SZ)),
+            )?;
+        }
         let caller = std::process::id();
         match action.as_str() {
             "install" | "repeat" => {
@@ -1137,6 +1031,13 @@ mod tests {
                 assert!(runtime::snapshot(&binary, &[], &[caller])?.is_empty());
             }
             _ => return Err("unrecognized isolated lifecycle phase".into()),
+        }
+        if bad_profile {
+            assert_eq!(fs::read(&bad_hive)?, bad_bytes);
+            assert_eq!(
+                read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?,
+                Some((personal_command.into(), REG_SZ))
+            );
         }
         println!("isolated lifecycle phase {action} passed");
         Ok(())
@@ -1255,35 +1156,24 @@ mod tests {
             "Path",
             Some((user_path, REG_EXPAND_SZ)),
         )?;
-        let legacy_profile = temp.join("legacy-profile");
-        fs::create_dir(&legacy_profile)?;
-        let legacy = open_hive(r"legacy-profile\NTUSER.DAT")?;
-        let legacy_command = format!(
-            "\"{}\" --timeout 12 --mode clear",
-            helper(&binary).display()
-        );
-        change_value(legacy.0, RUN, "ClipWipe", Some((&legacy_command, REG_SZ)))?;
-        drop(legacy);
+        let personal_command = "another application";
         change_value(
-            HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-314159265-271828182-161803398-4294960000",
-            "ProfileImagePath",
-            Some((
-                legacy_profile.to_str().ok_or("test path is not Unicode")?,
-                REG_SZ,
-            )),
+            HKEY_CURRENT_USER,
+            RUN,
+            "ClipWipe",
+            Some((personal_command, REG_SZ)),
         )?;
         install_at(&binary)?;
         install_at(&binary)?;
-        let legacy = open_hive(r"legacy-profile\NTUSER.DAT")?;
-        assert!(read_value(legacy.0, RUN, "ClipWipe")?.is_none());
-        drop(legacy);
         let expected = format!("{original};{}", directory(&binary)?);
         assert_eq!(
             read_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path")?,
             Some((expected, REG_EXPAND_SZ))
         );
-        assert!(read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?.is_none());
+        assert_eq!(
+            read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?,
+            Some((personal_command.into(), REG_SZ))
+        );
         assert_eq!(
             read_value(HKEY_CURRENT_USER, "Environment", "Path")?,
             Some((user_path.to_owned(), REG_EXPAND_SZ))
@@ -1304,30 +1194,48 @@ mod tests {
             )
         );
         assert_eq!(kind, REG_SZ);
-        assert!(read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?.is_none());
+        assert_eq!(
+            read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?,
+            Some((personal_command.into(), REG_SZ))
+        );
         disable(&binary)?;
         assert!(read_value(HKEY_LOCAL_MACHINE, RUN, "ClipWipe")?.is_none());
-        assert!(read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?.is_none());
+        assert_eq!(
+            read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?,
+            Some((personal_command.into(), REG_SZ))
+        );
+        // Personal settings remain untouched even when they look like an old
+        // ClipWipe command. Only this installation's HKLM value is managed.
         change_value(HKEY_CURRENT_USER, RUN, "ClipWipe", Some((&command, REG_SZ)))?;
         save_autostart(&binary, WatchOptions::default())?;
-        assert!(read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?.is_none());
+        assert_eq!(
+            read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?,
+            Some((command.clone(), REG_SZ))
+        );
         change_value(
-            HKEY_CURRENT_USER,
+            HKEY_LOCAL_MACHINE,
             RUN,
             "ClipWipe",
             Some(("another application", REG_SZ)),
         )?;
         assert!(disable(&binary).is_err());
         assert_eq!(
-            read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?,
+            read_value(HKEY_LOCAL_MACHINE, RUN, "ClipWipe")?,
             Some(("another application".into(), REG_SZ))
         );
-        change_value(HKEY_CURRENT_USER, RUN, "ClipWipe", None)?;
+        assert_eq!(
+            read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?,
+            Some((command.clone(), REG_SZ))
+        );
+        change_value(HKEY_LOCAL_MACHINE, RUN, "ClipWipe", None)?;
         save_autostart(&binary, WatchOptions::default())?;
         uninstall_at(&binary)?;
         assert!(read_value(HKEY_LOCAL_MACHINE, RUN, "ClipWipe")?.is_none());
         disable(&binary)?;
-        assert!(read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?.is_none());
+        assert_eq!(
+            read_value(HKEY_CURRENT_USER, RUN, "ClipWipe")?,
+            Some((command.clone(), REG_SZ))
+        );
         assert_eq!(
             read_value(HKEY_LOCAL_MACHINE, ENVIRONMENT, "Path")?,
             Some((original.to_owned(), REG_EXPAND_SZ))

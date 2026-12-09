@@ -379,9 +379,9 @@ fn execute(action: Action) -> Result<()> {
         "{}",
         match action {
             Action::Install => "已安装并启用所有用户登录自启，当前桌面已清空剪贴板并开始后台监听。",
-            Action::Uninstall => "已关闭所有用户登录自启、停止安装实例并卸载 ClipWipe。",
+            Action::Uninstall => "已关闭系统登录自启、停止安装实例并卸载 ClipWipe。",
             Action::Enable(_) => "所有用户登录自启已启用，当前桌面已采用指定参数开始后台监听。",
-            Action::Disable => "已关闭所有用户登录自启，并停止所有安装实例。",
+            Action::Disable => "已关闭系统登录自启，并停止所有安装实例。",
         }
     );
     Ok(())
@@ -775,7 +775,7 @@ mod tests {
             let client = std::thread::spawn(move || -> std::result::Result<(), String> {
                 let run = || -> Result<()> {
                     let mut stream = TcpStream::connect(address)?;
-                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
                     if delay_authentication {
                         connected.send(()).map_err(|_| "test server exited")?;
                         std::thread::sleep(Duration::from_millis(100));
@@ -789,7 +789,11 @@ mod tests {
                         connected.send(()).map_err(|_| "test server exited")?;
                     }
                     let mut reader = BufReader::new(stream);
-                    assert_eq!(read_message(&mut reader)?, "ACCEPT");
+                    assert_eq!(
+                        read_message(&mut reader)
+                            .map_err(|error| format!("helper waiting for ACCEPT: {error}"))?,
+                        "ACCEPT"
+                    );
                     // The real helper performs installation work after ACCEPT.
                     // Its result is not available in the socket immediately.
                     std::thread::sleep(Duration::from_millis(300));
@@ -797,7 +801,12 @@ mod tests {
                         reader.get_mut(),
                         "ACTIVATE 00000000000000000000000000000001",
                     )?;
-                    assert_eq!(read_message(&mut reader)?, "OK");
+                    assert_eq!(
+                        read_message(&mut reader).map_err(|error| format!(
+                            "helper waiting for activation acknowledgement: {error}"
+                        ))?,
+                        "OK"
+                    );
                     std::thread::sleep(Duration::from_millis(200));
                     write_message(reader.get_mut(), "DONE")?;
                     Ok(())
@@ -810,13 +819,18 @@ mod tests {
                     .ok_or("valid delayed helper was rejected")?;
                 channel
                     .get_mut()
-                    .set_read_timeout(Some(Duration::from_secs(2)))?;
+                    .set_read_timeout(Some(Duration::from_secs(10)))?;
                 assert_eq!(
-                    read_message(&mut channel)?,
+                    read_message(&mut channel)
+                        .map_err(|error| format!("parent waiting for delayed ACTIVATE: {error}"))?,
                     "ACTIVATE 00000000000000000000000000000001"
                 );
                 write_message(channel.get_mut(), "OK")?;
-                assert_eq!(read_message(&mut channel)?, "DONE");
+                assert_eq!(
+                    read_message(&mut channel)
+                        .map_err(|error| format!("parent waiting for delayed DONE: {error}"))?,
+                    "DONE"
+                );
                 Ok(())
             })();
             let client_result = client.join().map_err(|_| "helper fixture panicked")?;

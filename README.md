@@ -75,23 +75,23 @@ clipwipe uninstall
 - Linux 支持带 XFixes 的 X11，以及提供 `ext-data-control` 或 `wlr-data-control` 的原生 Wayland 桌面。系统级 XDG 自启文件位于 `/etc/xdg/autostart/clipwipe.desktop`；系统需在其 XDG 配置目录中包含 `/etc/xdg`。
 - 清理适用于文本、图片和文件列表。范围是当前复制粘贴使用的剪贴板，历史记录、云同步副本和 Linux 鼠标选区仍由各自应用或系统管理。
 - Linux 即时随机覆盖会由后台进程提供粘贴内容，下一次复制后退出。
-- 旧版每用户自启只在确认归属后迁移。Windows 检查系统用户配置；Linux 检查用户默认配置目录和活跃进程公开的自定义 XDG 路径，历史离线用户的任意自定义目录无法自动穷举。外部同名配置或不可访问配置会保留并报告。
+- 安装、启停和卸载只管理本程序的系统自启项，不扫描、加载或迁移其他用户的个人配置。系统自启中的外部同名项目仍会报错，避免误删。
 
 ## 发布包与构建
 
 | 系统 | 发布包 |
 | --- | --- |
-| Windows x64 | `ClipWipe-0.1.3-windows-x64.zip` |
-| Linux x64（glibc 2.34 或以上） | `ClipWipe-0.1.3-linux-x64.tar.gz` |
+| Windows x64 | `ClipWipe-0.1.4-windows-x64.zip` |
+| Linux x64（glibc 2.34 或以上） | `ClipWipe-0.1.4-linux-x64.tar.gz` |
 
-发布包位于 `dist/`，包含程序、说明和更新记录。Windows ZIP 内部目录为 `ClipWipe-0.1.3-win-x64`。Linux 包保留执行权限；单独复制二进制时可运行 `chmod +x clipwipe`。`SHA256SUMS.txt` 提供程序和压缩包的 SHA-256。
+发布包位于 `dist/`，包含程序、说明和更新记录。Windows ZIP 内部目录为 `ClipWipe-0.1.4-win-x64`。Linux 包保留执行权限；单独复制二进制时可运行 `chmod +x clipwipe`。`SHA256SUMS.txt` 提供程序和压缩包的 SHA-256。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\ClipWipe-0.1.3-windows-x64.zip
+Get-FileHash -Algorithm SHA256 .\ClipWipe-0.1.4-windows-x64.zip
 ```
 
 ```sh
-sha256sum ClipWipe-0.1.3-linux-x64.tar.gz
+sha256sum ClipWipe-0.1.4-linux-x64.tar.gz
 ```
 
 安装 Rust 和目标系统的链接工具链，运行 `cargo build --release --locked`。本机构建位于 `target/release/`，测试使用 `cargo test --locked`。

@@ -2,14 +2,11 @@ use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CStr, CString, OsStr, OsString},
-    io::{IsTerminal, Read},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{
-            ffi::{OsStrExt, OsStringExt},
-            fs::{MetadataExt, PermissionsExt},
-            process::CommandExt,
-        },
+    io::IsTerminal,
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
     },
     process::Command,
 };
@@ -154,7 +151,7 @@ fn owned_content(text: &str, binary: &Path) -> Result<bool> {
     };
     let arguments: Vec<_> = arguments.split_whitespace().collect();
     Ok(
-        matches!(arguments.as_slice(), ["watch" | "__autostart-watch", "--timeout", seconds, "--mode", "clear" | "random"]
+        matches!(arguments.as_slice(), ["__autostart-watch", "--timeout", seconds, "--mode", "clear" | "random"]
         if seconds.parse::<u64>().is_ok_and(|seconds| seconds > 0)),
     )
 }
@@ -222,226 +219,17 @@ fn account(uid: libc::uid_t) -> Result<Account> {
     }
 }
 
-// Open directory components without following user-controlled symlinks. Later
-// reads and unlink use this descriptor, so a renamed home cannot redirect them.
-fn directory_without_symlinks(path: &Path) -> Result<Option<fs::File>> {
-    use std::path::Component;
-    if !path.is_absolute() {
-        return Err("自启目录必须是绝对路径".into());
-    }
-    let mut directory = fs::File::open("/")?;
-    for component in path.components() {
-        let Component::Normal(name) = component else {
-            if matches!(component, Component::RootDir) {
-                continue;
-            }
-            return Err(format!("自启目录含有不安全的路径组件：{}", path.display()).into());
-        };
-        let name = CString::new(name.as_bytes())?;
-        let raw = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        };
-        if raw < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::NotFound {
-                return Ok(None);
-            }
-            return Err(format!("无法安全访问自启目录 {}：{error}", path.display()).into());
-        }
-        directory = unsafe { fs::File::from_raw_fd(raw) };
-    }
-    Ok(Some(directory))
-}
-
-struct LegacyEntry {
-    path: PathBuf,
-    directory: fs::File,
-    identity: (u64, u64),
-}
-
-fn inspect_legacy(config: &Path, uid: libc::uid_t, binary: &Path) -> Result<Option<LegacyEntry>> {
-    let path = config.join("autostart/clipwipe.desktop");
-    // Nonexistent profiles need no traversal. In particular, inactive system
-    // accounts may have legacy /var/run homes that are symlinks on modern hosts.
-    match fs::symlink_metadata(&path) {
-        Ok(_) => (),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(format!("无法检查旧自启路径 {}：{error}", path.display()).into()),
-    }
-    let Some(directory) = directory_without_symlinks(path.parent().expect("autostart parent"))?
-    else {
-        return Ok(None);
-    };
-    let raw = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            c"clipwipe.desktop".as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        )
-    };
-    if raw < 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::NotFound {
-            return Ok(None);
-        }
-        return Err(format!("无法安全检查旧自启文件 {}：{error}", path.display()).into());
-    }
-    let mut file = unsafe { fs::File::from_raw_fd(raw) };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.uid() != uid {
-        return Err(format!("旧自启文件不是预期用户的普通文件：{}", path.display()).into());
-    }
-    let mut text = String::new();
-    Read::by_ref(&mut file)
-        .take(64 * 1024 + 1)
-        .read_to_string(&mut text)?;
-    if text.len() > 64 * 1024 || !owned_content(&text, binary)? {
-        return Err(format!(
-            "旧同名自启文件由其他程序管理或已修改，已保留：{}",
-            path.display()
-        )
-        .into());
-    }
-    Ok(Some(LegacyEntry {
-        path,
-        directory,
-        identity: (metadata.dev(), metadata.ino()),
-    }))
-}
-
-fn legacy_candidates(binary: &Path) -> Result<Vec<(PathBuf, libc::uid_t)>> {
-    if binary != Path::new(SYSTEM_BINARY) {
-        return Ok(Vec::new());
-    }
-    let mut candidates = BTreeSet::new();
-    for line in fs::read("/etc/passwd")?.split(|byte| *byte == b'\n') {
-        let fields: Vec<_> = line.split(|byte| *byte == b':').collect();
-        if fields.len() < 7 {
-            continue;
-        }
-        let Ok(uid) = std::str::from_utf8(fields[2])
-            .unwrap_or("")
-            .parse::<libc::uid_t>()
-        else {
-            continue;
-        };
-        let home = PathBuf::from(OsString::from_vec(fields[5].to_vec()));
-        if home.is_absolute() && home != Path::new("/") {
-            candidates.insert((home.join(".config"), uid));
-        }
-    }
-    for process in fs::read_dir("/proc")? {
-        let process = process?;
-        if process
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-            .is_none()
-        {
-            continue;
-        }
-        let metadata = match fs::metadata(process.path()) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        let environment = match fs::read(process.path().join("environ")) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        for variable in environment.split(|byte| *byte == 0) {
-            if let Some(value) = variable.strip_prefix(b"XDG_CONFIG_HOME=") {
-                let config = PathBuf::from(OsString::from_vec(value.to_vec()));
-                if config.is_absolute() && config != Path::new("/etc/xdg") {
-                    let owner = match fs::symlink_metadata(&config) {
-                        Ok(owner) if owner.is_dir() => owner.uid(),
-                        _ => continue,
-                    };
-                    // sudo -E can retain the originating user's XDG path in a
-                    // root process. Avoid treating that as a root-owned profile.
-                    let sudo_uid = environment
-                        .split(|byte| *byte == 0)
-                        .find_map(|variable| variable.strip_prefix(b"SUDO_UID="))
-                        .and_then(|value| std::str::from_utf8(value).ok())
-                        .and_then(|value| value.parse::<libc::uid_t>().ok());
-                    if owner == metadata.uid() || (metadata.uid() == 0 && sudo_uid == Some(owner)) {
-                        candidates.insert((config, owner));
-                    }
-                }
-            }
-        }
-    }
-    Ok(candidates.into_iter().collect())
-}
-
-fn legacy_entries(binary: &Path) -> Result<Vec<LegacyEntry>> {
-    let mut entries = Vec::new();
-    for (config, uid) in legacy_candidates(binary)? {
-        if let Some(entry) = inspect_legacy(&config, uid, binary)? {
-            entries.push(entry);
-        }
-    }
-    Ok(entries)
-}
-
-fn remove_legacy(entries: Vec<LegacyEntry>) -> Result<()> {
-    for entry in entries {
-        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let status = unsafe {
-            libc::fstatat(
-                entry.directory.as_raw_fd(),
-                c"clipwipe.desktop".as_ptr(),
-                metadata.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if status != 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::NotFound {
-                continue;
-            }
-            return Err(error.into());
-        }
-        let metadata = unsafe { metadata.assume_init() };
-        if (metadata.st_dev, metadata.st_ino) != entry.identity {
-            return Err(format!(
-                "旧自启文件在检查后发生变化，已保留：{}",
-                entry.path.display()
-            )
-            .into());
-        }
-        if unsafe { libc::unlinkat(entry.directory.as_raw_fd(), c"clipwipe.desktop".as_ptr(), 0) }
-            != 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        entry.directory.sync_all()?;
-    }
-    Ok(())
-}
-
-fn prepare_autostart(binary: &Path) -> Result<(PathBuf, Vec<LegacyEntry>)> {
+fn prepare_autostart(binary: &Path) -> Result<PathBuf> {
     let file = desktop(binary);
     if binary == Path::new(SYSTEM_BINARY) {
         root_directory(file.parent().expect("system autostart directory"), 0o755)?;
     }
     own_desktop(&file, binary)?;
-    let legacy = legacy_entries(binary)?;
-    Ok((file, legacy))
+    Ok(file)
 }
 
 pub(super) fn enable(path: &Path, options: WatchOptions) -> Result<()> {
-    let (file, legacy) = prepare_autostart(path)?;
+    let file = prepare_autostart(path)?;
     let exec = quote_exec(path)?;
     let try_exec = path
         .to_str()
@@ -452,14 +240,12 @@ pub(super) fn enable(path: &Path, options: WatchOptions) -> Result<()> {
         options.timeout.as_secs(),
         options.mode.as_str()
     );
-    publish(&file, content.as_bytes(), 0o644)?;
-    remove_legacy(legacy)
+    publish(&file, content.as_bytes(), 0o644)
 }
 
 pub(super) fn disable(path: &Path) -> Result<()> {
-    let (file, legacy) = prepare_autostart(path)?;
-    remove_if_present(&file)?;
-    remove_legacy(legacy)
+    let file = prepare_autostart(path)?;
+    remove_if_present(&file)
 }
 
 fn supplementary_groups(user: &Account) -> Result<Vec<libc::gid_t>> {
@@ -735,25 +521,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn service_account_home_that_is_a_file_has_no_legacy_autostart() -> Result<()> {
-        let root = temporary_path(&env::temp_dir())?;
-        fs::create_dir(&root)?;
-        let home = root.join("service-home");
-        fs::write(&home, b"not a directory")?;
-        assert!(
-            inspect_legacy(
-                &home.join(".config"),
-                unsafe { libc::geteuid() },
-                Path::new(SYSTEM_BINARY)
-            )?
-            .is_none()
-        );
-        fs::remove_file(home)?;
-        fs::remove_dir(root)?;
-        Ok(())
-    }
-
-    #[test]
     fn exec_escapes_both_desktop_entry_and_argument_syntax() {
         assert_eq!(
             quote_exec(Path::new("/a b/10%/$x\"\\")).unwrap(),
@@ -764,18 +531,15 @@ mod tests {
     #[test]
     fn desktop_ownership_requires_managed_marker_and_exact_executable() -> Result<()> {
         let binary = Path::new("/usr/local/bin/clipwipe");
-        let old =
-            format!("{HEADER}Exec=\"/usr/local/bin/clipwipe\" watch --timeout 30 --mode clear\n");
-        assert!(owned_content(&old, binary)?);
-        assert!(owned_content(
-            &old.replace("watch", "__autostart-watch"),
-            binary
-        )?);
+        let current = format!(
+            "{HEADER}Exec=\"/usr/local/bin/clipwipe\" __autostart-watch --timeout 30 --mode clear\n"
+        );
+        assert!(owned_content(&current, binary)?);
         for other in [
-            old.replace("clipwipe\"", "other\""),
-            old.replace("# Managed by ClipWipe\n", ""),
-            old.replace("--timeout 30", "--timeout 0"),
-            format!("{old}Exec=/bin/false\n"),
+            current.replace("clipwipe\"", "other\""),
+            current.replace("# Managed by ClipWipe\n", ""),
+            current.replace("--timeout 30", "--timeout 0"),
+            format!("{current}Exec=/bin/false\n"),
         ] {
             assert!(!owned_content(&other, binary)?);
         }
@@ -783,12 +547,14 @@ mod tests {
     }
 
     #[test]
-    fn isolated_system_autostart_is_shared_and_removes_owned_legacy_only() -> Result<()> {
+    fn isolated_system_autostart_preserves_personal_configuration() -> Result<()> {
         let root = temporary_path(&env::temp_dir())?;
         fs::create_dir(&root)?;
         let binary = root.join("clipwipe");
-        let user_config = root.join("user-config");
-        let legacy = user_config.join("autostart/clipwipe.desktop");
+        let personal = root.join("user-config/autostart/clipwipe.desktop");
+        let personal_content = "[Desktop Entry]\nExec=/bin/false\n";
+        fs::create_dir_all(personal.parent().unwrap())?;
+        fs::write(&personal, personal_content)?;
         let options = WatchOptions::default();
         enable(&binary, options)?;
         let shared = desktop(&binary);
@@ -796,27 +562,37 @@ mod tests {
         assert!(
             fs::read_to_string(&shared)?.contains("__autostart-watch --timeout 30 --mode clear")
         );
-        fs::create_dir_all(legacy.parent().unwrap())?;
-        fs::write(
-            &legacy,
-            format!(
-                "{HEADER}Exec={} watch --timeout 30 --mode clear\n",
-                quote_exec(&binary)?
-            ),
+        assert_eq!(fs::read_to_string(&personal)?, personal_content);
+        enable(
+            &binary,
+            WatchOptions {
+                timeout: std::time::Duration::from_secs(60),
+                mode: crate::Mode::Random,
+            },
         )?;
-        let uid = unsafe { libc::geteuid() };
-        let entry = inspect_legacy(&user_config, uid, &binary)?.unwrap();
-        remove_legacy(vec![entry])?;
-        assert!(!legacy.exists());
-        fs::write(&legacy, "[Desktop Entry]\nExec=/bin/false\n")?;
-        assert!(inspect_legacy(&user_config, uid, &binary).is_err());
-        assert!(legacy.exists());
-        fs::remove_file(&legacy)?;
-        std::os::unix::fs::symlink(&shared, &legacy)?;
-        assert!(inspect_legacy(&user_config, uid, &binary).is_err());
-        assert!(shared.exists());
+        assert!(
+            fs::read_to_string(&shared)?.contains("__autostart-watch --timeout 60 --mode random")
+        );
+        assert_eq!(fs::read_to_string(&personal)?, personal_content);
         disable(&binary)?;
         assert!(!shared.exists());
+        assert_eq!(fs::read_to_string(&personal)?, personal_content);
+
+        let foreign_content = "[Desktop Entry]\nExec=/bin/true\n";
+        fs::write(&shared, foreign_content)?;
+        assert!(enable(&binary, options).is_err());
+        assert!(disable(&binary).is_err());
+        assert_eq!(fs::read_to_string(&shared)?, foreign_content);
+        fs::remove_file(&shared)?;
+
+        let target = root.join("unrelated.desktop");
+        fs::write(&target, foreign_content)?;
+        std::os::unix::fs::symlink(&target, &shared)?;
+        assert!(enable(&binary, options).is_err());
+        assert!(disable(&binary).is_err());
+        assert!(fs::symlink_metadata(&shared)?.file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target)?, foreign_content);
+        assert_eq!(fs::read_to_string(&personal)?, personal_content);
         fs::remove_dir_all(root)?;
         Ok(())
     }
